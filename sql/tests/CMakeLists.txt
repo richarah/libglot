@@ -118,6 +118,8 @@ add_sql_test(test_nothing_dropped)                # nothing the query says is le
 target_compile_definitions(test_nothing_dropped PRIVATE NOTHING_DROPPED_CHECK_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/check_same_rows_dropped.py")
 add_sql_test(test_query_completeness)             # PostgreSQL query features (IS DISTINCT FROM, VALUES, named windows, INTERVAL ...) in every dialect
 target_compile_definitions(test_query_completeness PRIVATE QUERY_COMPLETENESS_CHECK_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/check_same_rows_dropped.py")
+add_sql_test(test_statement_completeness)         # guard against dropped text, QUALIFY, GROUP BY extensions, MERGE, SELECT INTO, APPLY, OUTPUT
+target_compile_definitions(test_statement_completeness PRIVATE STATEMENT_COMPLETENESS_CHECK_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/check_same_rows_dropped.py")
 
 # ============================================================================
 # OLAP and advanced SQL: not built yet. These suites test complete_features.h, which does not
@@ -132,5 +134,5 @@ target_compile_definitions(test_query_completeness PRIVATE QUERY_COMPLETENESS_CH
 # add_sql_test(test_output_clause)               # 15 TEST_CASEs - SQL Server OUTPUT
 # add_sql_test(test_json_path)                   # 20 TEST_CASEs - JSON path expressions
 
-message(STATUS "libglot-sql: 56 test executables configured")
+message(STATUS "libglot-sql: 57 test executables configured")
 message(STATUS "  Progress: ALL SQL features implemented and tested")

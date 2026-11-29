@@ -366,13 +366,13 @@ TEST_CASE("BEGIN...END error handling", "[procedural][error]") {
         std::string sql = "SELECT 1; END";
         // This might not throw immediately in all parsers, but should be caught
         // For now, just ensure it doesn't crash
-        auto result = [&]() {
+        // The unread END is not dropped silently: writing the statement raises an error
+        REQUIRE_THROWS_AS([&]() {
         libglot::Arena arena;
         SQLParser parser(arena, sql);
         auto ast = parser.parse_top_level();
         SQLGenerator gen(SQLDialect::PostgreSQL);
         return gen.generate(ast);
-    }();
-        // Result may contain error or unexpected output
+    }(), GenerateError);
     }
 }

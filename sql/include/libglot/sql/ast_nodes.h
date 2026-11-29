@@ -360,6 +360,12 @@ struct SQLNode : libglot::AstNodeBase<SQLNode, SQLNodeKind> {
 
     /// Source location (optional, for error reporting)
     libglot::SourceLocation loc{};
+
+    /// Text of the statement that the parser did not read (set on the statement node by
+    /// parse_top_level). Generating a node that has some raises GenerateError.
+    std::string_view unparsed_tail{};
+    /// True when unparsed_tail is further statements and not a part of this statement.
+    bool tail_is_statements = false;
 };
 
 // Verify concept satisfaction
@@ -680,6 +686,7 @@ struct JoinClause : SQLNode {
 
 struct LateralJoin : SQLNode {
     SQLNode* table_expr;  // Subquery or table function
+    bool apply = false;   // written CROSS APPLY or OUTER APPLY, and not LATERAL
 
     explicit LateralJoin(SQLNode* expr)
         : SQLNode(SQLNodeKind::LATERAL_JOIN), table_expr(expr) {}
@@ -714,6 +721,14 @@ struct NamedWindow {
     WindowSpec* spec;
 };
 
+/// SQL Server's OUTPUT ... INTO target [(columns)]: a table or a table variable
+struct OutputInto {
+    TableRef* table = nullptr;
+    std::string_view variable;                // @table_var
+    std::vector<std::string_view> columns;
+    [[nodiscard]] bool present() const noexcept { return table || !variable.empty(); }
+};
+
 struct SelectStmt : SQLNode {
     WithClause* with;                     // WITH clause (CTEs)
     std::vector<SQLNode*> columns;        // SELECT columns
@@ -733,6 +748,8 @@ struct SelectStmt : SQLNode {
     std::string_view lock_mode;           // FOR UPDATE: "UPDATE", "NO KEY UPDATE", "SHARE", "KEY SHARE"; empty for none
     std::vector<std::string_view> lock_of;  // FOR UPDATE OF t, u
     std::string_view lock_wait;           // "NOWAIT" or "SKIP LOCKED"; empty for none
+    TableRef* into_table = nullptr;       // SELECT ... INTO new_table
+    std::vector<std::string_view> into_variables;  // SELECT ... INTO @a, @b
 
     SelectStmt()
         : SQLNode(SQLNodeKind::SELECT_STMT), with(nullptr), from(nullptr), where(nullptr),
@@ -838,6 +855,8 @@ struct InsertStmt : SQLNode {
     std::vector<std::pair<std::string_view, SQLNode*>> conflict_assignments;  // DO UPDATE SET column = value
     SQLNode* conflict_where = nullptr;              // DO UPDATE SET ... WHERE ...
     std::vector<SQLNode*> returning;                // RETURNING
+    std::vector<SQLNode*> output;                   // OUTPUT INSERTED.a (SQL Server)
+    OutputInto output_into;                         // OUTPUT ... INTO
 
     InsertStmt()
         : SQLNode(SQLNodeKind::INSERT_STMT), table(nullptr), select_query(nullptr) {}
@@ -849,6 +868,8 @@ struct UpdateStmt : SQLNode {
     SQLNode* where;
     SQLNode* from;  // FROM clause (for joins)
     std::vector<SQLNode*> returning;  // RETURNING
+    std::vector<SQLNode*> output;     // OUTPUT INSERTED.a, DELETED.a (SQL Server)
+    OutputInto output_into;           // OUTPUT ... INTO
 
     UpdateStmt()
         : SQLNode(SQLNodeKind::UPDATE_STMT), table(nullptr), where(nullptr), from(nullptr) {}
@@ -859,18 +880,34 @@ struct DeleteStmt : SQLNode {
     SQLNode* where;
     SQLNode* using_clause;  // USING clause (for joins)
     std::vector<SQLNode*> returning;  // RETURNING
+    std::vector<SQLNode*> output;     // OUTPUT DELETED.a (SQL Server)
+    OutputInto output_into;           // OUTPUT ... INTO
 
     DeleteStmt()
         : SQLNode(SQLNodeKind::DELETE_STMT), table(nullptr), where(nullptr), using_clause(nullptr) {}
 };
 
-struct MergeStmt : SQLNode {
-    TableRef* target;
-    SQLNode* source;
-    SQLNode* on_condition;
-    std::vector<std::pair<std::string_view, SQLNode*>> update_assignments;  // WHEN MATCHED UPDATE
+/// One WHEN clause of MERGE
+struct MergeWhen {
+    enum class Kind { MATCHED, NOT_MATCHED, NOT_MATCHED_BY_SOURCE };
+    enum class Action { UPDATE, DELETE, INSERT };
+
+    Kind kind = Kind::MATCHED;
+    bool by_target_written = false;    // WHEN NOT MATCHED BY TARGET
+    SQLNode* condition = nullptr;      // WHEN ... AND condition
+    Action action = Action::UPDATE;
+    std::vector<std::pair<std::string_view, SQLNode*>> assignments;  // UPDATE SET
     std::vector<std::string_view> insert_columns;
     std::vector<SQLNode*> insert_values;
+};
+
+struct MergeStmt : SQLNode {
+    TableRef* target;                  // with its alias
+    SQLNode* source;                   // table or subquery, with its alias
+    SQLNode* on_condition;
+    std::vector<MergeWhen> whens;
+    std::vector<SQLNode*> output;      // OUTPUT (SQL Server)
+    OutputInto output_into;
 
     MergeStmt()
         : SQLNode(SQLNodeKind::MERGE_STMT), target(nullptr), source(nullptr), on_condition(nullptr) {}
@@ -925,6 +962,8 @@ struct CreateTableStmt : SQLNode {
     bool if_not_exists;
     bool temporary;
     SelectStmt* as_select;  // CREATE TABLE AS SELECT
+    bool or_replace = false;        // CREATE OR REPLACE TABLE
+    bool global_temporary = false;  // CREATE GLOBAL TEMPORARY TABLE
 
     CreateTableStmt()
         : SQLNode(SQLNodeKind::CREATE_TABLE_STMT), table(nullptr),
@@ -1278,6 +1317,7 @@ struct RaiseStmt : SQLNode {
 
 struct OpenCursorStmt : SQLNode {
     std::string_view cursor_name;
+    std::vector<SQLNode*> args;  // OPEN c(1, 'a')
 
     OpenCursorStmt() : SQLNode(SQLNodeKind::OPEN_CURSOR_STMT) {}
 };

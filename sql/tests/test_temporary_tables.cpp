@@ -15,16 +15,14 @@ static std::string test_round_trip(const std::string& sql, SQLDialect dialect = 
 TEST_CASE("Temporary tables - PostgreSQL", "[temp][postgresql]") {
     SECTION("CREATE TEMP TABLE") {
         std::string sql = "CREATE TEMP TABLE temp_users (id INT, name VARCHAR(100))";
-        std::string result = test_round_trip(sql);
-        REQUIRE(result.find("CREATE") != std::string::npos);
-        REQUIRE(result.find("TEMP") != std::string::npos);
-        REQUIRE(result.find("TABLE") != std::string::npos);
+        // Column definitions are not read yet, so the statement is not written (it used to come out as "(...)")
+        REQUIRE_THROWS_AS(test_round_trip(sql), GenerateError);
     }
 
     SECTION("CREATE TEMPORARY TABLE") {
         std::string sql = "CREATE TEMPORARY TABLE session_data (user_id INT, session_key VARCHAR(255))";
-        std::string result = test_round_trip(sql);
-        REQUIRE(result.find("TEMPORARY") != std::string::npos);
+        // Column definitions are not read yet, so the statement is not written (it used to come out as "(...)")
+        REQUIRE_THROWS_AS(test_round_trip(sql), GenerateError);
     }
 
     SECTION("CREATE TEMP TABLE with SELECT") {
@@ -46,8 +44,8 @@ TEST_CASE("Temporary tables - PostgreSQL", "[temp][postgresql]") {
 TEST_CASE("Temporary tables - MySQL", "[temp][mysql]") {
     SECTION("CREATE TEMPORARY TABLE") {
         std::string sql = "CREATE TEMPORARY TABLE temp_results (id INT, value DECIMAL(10,2))";
-        std::string result = test_round_trip(sql, SQLDialect::MySQL);
-        REQUIRE(result.find("TEMPORARY") != std::string::npos);
+        // Column definitions are not read yet, so the statement is not written (it used to come out as "(...)")
+        REQUIRE_THROWS_AS(test_round_trip(sql, SQLDialect::MySQL), GenerateError);
     }
 
     SECTION("CREATE TEMPORARY TABLE with ENGINE") {
@@ -126,16 +124,16 @@ TEST_CASE("Temporary tables - BigQuery", "[temp][bigquery]") {
 
     SECTION("CREATE TEMPORARY TABLE") {
         std::string sql = "CREATE TEMPORARY TABLE session_data (user_id INT64, timestamp TIMESTAMP)";
-        std::string result = test_round_trip(sql, SQLDialect::BigQuery);
-        REQUIRE(result.find("TEMPORARY") != std::string::npos);
+        // Column definitions are not read yet, so the statement is not written (it used to come out as "(...)")
+        REQUIRE_THROWS_AS(test_round_trip(sql, SQLDialect::BigQuery), GenerateError);
     }
 }
 
 TEST_CASE("Temporary tables - Snowflake", "[temp][snowflake]") {
     SECTION("CREATE TEMPORARY TABLE") {
         std::string sql = "CREATE TEMPORARY TABLE temp_calculations (id NUMBER, result FLOAT)";
-        std::string result = test_round_trip(sql, SQLDialect::Snowflake);
-        REQUIRE(result.find("TEMPORARY") != std::string::npos);
+        // Column definitions are not read yet, so the statement is not written (it used to come out as "(...)")
+        REQUIRE_THROWS_AS(test_round_trip(sql, SQLDialect::Snowflake), GenerateError);
     }
 
     SECTION("CREATE TEMP TABLE") {
@@ -148,8 +146,8 @@ TEST_CASE("Temporary tables - Snowflake", "[temp][snowflake]") {
 TEST_CASE("Temporary tables - DuckDB", "[temp][duckdb]") {
     SECTION("CREATE TEMP TABLE") {
         std::string sql = "CREATE TEMP TABLE analysis_results (category VARCHAR, count BIGINT)";
-        std::string result = test_round_trip(sql, SQLDialect::DuckDB);
-        REQUIRE(result.find("TEMP") != std::string::npos);
+        // Column definitions are not read yet, so the statement is not written (it used to come out as "(...)")
+        REQUIRE_THROWS_AS(test_round_trip(sql, SQLDialect::DuckDB), GenerateError);
     }
 }
 

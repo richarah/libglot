@@ -549,6 +549,105 @@ enum class DistinctFromStyle : uint8_t {
     }
 }
 
+/// SELECT ... QUALIFY condition on window functions. Other dialects get a subquery that filters the
+/// window function (when the query is simple enough) or an error.
+[[nodiscard]] constexpr bool supports_qualify(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::Snowflake: case SQLDialect::BigQuery: case SQLDialect::DuckDB:
+        case SQLDialect::Teradata: case SQLDialect::Databricks: case SQLDialect::Redshift:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// Dialects that have no QUALIFY get the subquery, except these, which raise an error instead
+[[nodiscard]] constexpr bool qualify_rewrite_allowed(SQLDialect d) noexcept {
+    return d != SQLDialect::ClickHouse && d != SQLDialect::SparkSQL && d != SQLDialect::Hive;
+}
+
+/// QUALIFY comes before the WINDOW clause (BigQuery) and not after it
+[[nodiscard]] constexpr bool qualify_before_window(SQLDialect d) noexcept {
+    return d == SQLDialect::BigQuery;
+}
+
+/// How a dialect joins to a subquery or function that uses columns of the tables on its left
+enum class LateralStyle : uint8_t {
+    Lateral,        ///< CROSS JOIN LATERAL, LEFT JOIN LATERAL ... ON TRUE
+    Apply,          ///< CROSS APPLY, OUTER APPLY
+    ApplyOrLateral, ///< APPLY when there is no ON condition, LATERAL with ON otherwise (Oracle 12c)
+    None
+};
+
+[[nodiscard]] constexpr LateralStyle lateral_style(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::SQLServer: case SQLDialect::AzureSynapse:
+            return LateralStyle::Apply;
+        case SQLDialect::Oracle:
+            return LateralStyle::ApplyOrLateral;
+        case SQLDialect::SQLite: case SQLDialect::MariaDB: case SQLDialect::ClickHouse: case SQLDialect::BigQuery:
+        case SQLDialect::Redshift: case SQLDialect::Teradata: case SQLDialect::Hive:
+            return LateralStyle::None;
+        default:
+            return LateralStyle::Lateral;
+    }
+}
+
+/// CREATE OR REPLACE TABLE
+[[nodiscard]] constexpr bool supports_create_or_replace_table(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::ANSI: case SQLDialect::PostgreSQL: case SQLDialect::Snowflake: case SQLDialect::BigQuery:
+        case SQLDialect::DuckDB: case SQLDialect::Databricks: case SQLDialect::SparkSQL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// What a dialect does with SELECT a INTO new_table FROM t
+enum class SelectIntoStyle : uint8_t {
+    Keep,           ///< PostgreSQL, SQL Server: written as it is
+    CreateTableAs,  ///< CREATE TABLE new_table AS SELECT a FROM t
+    None            ///< no statement that does the same
+};
+
+[[nodiscard]] constexpr SelectIntoStyle select_into_style(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::PostgreSQL: case SQLDialect::SQLServer: case SQLDialect::AzureSynapse:
+        case SQLDialect::Greenplum: case SQLDialect::Citus: case SQLDialect::TimescaleDB:
+            return SelectIntoStyle::Keep;
+        case SQLDialect::DB2: case SQLDialect::Teradata: case SQLDialect::ClickHouse:
+        case SQLDialect::Informix: case SQLDialect::Firebird: case SQLDialect::SAPHANA:
+            return SelectIntoStyle::None;
+        default:
+            return SelectIntoStyle::CreateTableAs;
+    }
+}
+
+/// MERGE INTO target USING source ON ... WHEN MATCHED / NOT MATCHED ...
+struct MergeSyntax {
+    bool merge = false;
+    bool by_source = false;         ///< WHEN NOT MATCHED BY SOURCE
+    bool by_target_keyword = false; ///< WHEN NOT MATCHED BY TARGET is accepted (it is the default)
+    bool oracle_form = false;       ///< one UPDATE and one INSERT clause, conditions are written as WHERE
+};
+
+[[nodiscard]] constexpr MergeSyntax merge_syntax(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::ANSI: case SQLDialect::Snowflake: case SQLDialect::DB2: case SQLDialect::DuckDB:
+        case SQLDialect::Trino:
+            return {true, false, false, false};
+        case SQLDialect::PostgreSQL:
+            return {true, true, true, false};  // BY SOURCE needs PostgreSQL 17
+        case SQLDialect::SQLServer: case SQLDialect::BigQuery: case SQLDialect::Databricks:
+            return {true, true, true, false};
+        case SQLDialect::Oracle:
+            return {true, false, false, true};
+        default:
+            return {};
+    }
+}
+
 /// How a dialect can have a VALUES list as a table
 enum class ValuesStyle : uint8_t {
     Standard,  ///< (VALUES (1, 'a'), (2, 'b')) AS v(x, y)

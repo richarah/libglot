@@ -44,16 +44,85 @@ public:
     // ========================================================================
 
     /// One statement, and the semicolons after it. Several statements are read with
-    /// while (!parser.at_end()) parser.parse_top_level().
+    /// while (!parser.at_end()) parser.parse_top_level(), or all at once with parse_script().
+    /// Text of the statement that is not understood is kept in node->unparsed_tail, and
+    /// generating the statement then raises GenerateError (parsing alone does not fail).
+    /// When the caller never asks at_end() (it reads one statement), further statements are
+    /// kept in the same way, so they do not vanish silently.
     SQLNode* parse_top_level() {
         SQLNode* stmt = parse_statement();
+        if (stmt) keep_unread(stmt);
         while (match(TK::SEMICOLON)) {
+        }
+        if (stmt && !loop_reader_ && !is_eof() && stmt->unparsed_tail.empty()) {
+            const auto& first = current();
+            const char* b = first.text.data();
+            const char* e = b + first.text.size();
+            size_t i = this->pos_;
+            while (i < this->tokens_.size() && this->tokens_[i].type != TK::EOF_TOKEN) {
+                const auto& t = this->tokens_[i++];
+                if (!t.text.empty() && t.text.data() >= b) e = t.text.data() + t.text.size();
+            }
+            stmt->unparsed_tail = std::string_view(b, static_cast<size_t>(e - b));
+            stmt->tail_is_statements = true;
         }
         return stmt;
     }
 
-    /// True when no tokens are left, so there is no statement to read
-    [[nodiscard]] bool at_end() const noexcept { return this->is_eof(); }
+    /// Keeps the text of the tokens up to the end of the statement (a semicolon or the end of the text),
+    /// or up to the next comma, in node->unparsed_tail. The text is not understood, so generating the
+    /// node raises an error instead of writing less than was read.
+    void keep_unread(SQLNode* node, bool stop_at_comma = false) {
+        if (is_eof() || check(TK::SEMICOLON) || (stop_at_comma && check(TK::COMMA))) return;
+        const char* b = current().text.data();
+        const char* e = b + current().text.size();
+        while (!is_eof() && !check(TK::SEMICOLON) && !(stop_at_comma && check(TK::COMMA))) {
+            const auto& t = current();
+            if (!t.text.empty() && t.text.data() >= b) e = t.text.data() + t.text.size();
+            (void)advance();
+        }
+        add_unread(node, std::string_view(b, static_cast<size_t>(e - b)));
+    }
+
+    /// Adds text that was read but not understood to node->unparsed_tail
+    static void add_unread(SQLNode* node, std::string_view text) {
+        if (text.empty()) return;
+        if (node->unparsed_tail.empty()) {
+            node->unparsed_tail = text;
+            return;
+        }
+        const char* b = std::min(node->unparsed_tail.data(), text.data());
+        const char* e = std::max(node->unparsed_tail.data() + node->unparsed_tail.size(), text.data() + text.size());
+        node->unparsed_tail = std::string_view(b, static_cast<size_t>(e - b));
+    }
+
+    /// Everything from the token at start_pos to the last token read is not understood
+    void mark_statement_unread(SQLNode* node, size_t start_pos) {
+        if (start_pos >= this->tokens_.size() || this->pos_ == 0) return;
+        const auto& first = this->tokens_[start_pos];
+        const auto& last = this->tokens_[this->pos_ - 1];
+        const char* b = first.text.data();
+        const char* e = last.text.data() + last.text.size();
+        if (e > b) add_unread(node, std::string_view(b, static_cast<size_t>(e - b)));
+    }
+
+    /// Every statement of the text, separated by semicolons. Write them with
+    /// SQLGenerator::generate_script.
+    std::vector<SQLNode*> parse_script() {
+        loop_reader_ = true;
+        std::vector<SQLNode*> out;
+        while (match(TK::SEMICOLON)) {
+        }
+        while (!is_eof()) out.push_back(parse_top_level());
+        return out;
+    }
+
+    /// True when no tokens are left, so there is no statement to read. A caller that asks
+    /// this reads statements in a loop, so statements after the first are not treated as unread.
+    [[nodiscard]] bool at_end() noexcept {
+        loop_reader_ = true;
+        return this->is_eof();
+    }
 
     SQLNode* parse_statement() {
         // Dispatch to appropriate statement parser
@@ -516,7 +585,8 @@ public:
         }
 
         // Function call or column reference (including keywords used as identifiers)
-        if (check(TK::IDENTIFIER) || check(TK::RANK) || check(TK::ORDER) || check(TK::TEMP) || check(TK::LEVEL) ||
+        if (check(TK::IDENTIFIER) || ((check(TK::INSERTED) || check(TK::DELETED)) && peek(1).type == TK::DOT) ||
+            check(TK::RANK) || check(TK::ORDER) || check(TK::TEMP) || check(TK::LEVEL) ||
             check(TK::COUNT) || check(TK::SUM) || check(TK::AVG) || check(TK::MIN) || check(TK::MAX) ||
             check(TK::DENSE_RANK) || check(TK::ROW_NUMBER) || check(TK::NTILE) ||
             check(TK::LEAD) || check(TK::LAG) || check(TK::FIRST_VALUE) || check(TK::LAST_VALUE) || check(TK::NTH_VALUE) ||
@@ -928,6 +998,17 @@ public:
             error("Expected column list after SELECT");
         }
 
+        // INTO new_table, or INTO @a, @b
+        if (match(TK::INTO)) {
+            if (check(TK::PARAMETER)) {
+                do {
+                    stmt->into_variables.push_back(advance().text);
+                } while (match(TK::COMMA));
+            } else {
+                stmt->into_table = parse_table_ref();
+            }
+        }
+
         // FROM clause
         if (match(TK::FROM)) {
             stmt->from = parse_from_clause();
@@ -945,17 +1026,26 @@ public:
             do {
                 stmt->group_by.push_back(parse_grouping_element());
             } while (match(TK::COMMA));
-            if (check(TK::WITH) && is_word(peek(1), "ROLLUP")) {
+            if (check(TK::WITH) && (is_word(peek(1), "ROLLUP") || is_word(peek(1), "CUBE"))) {
                 (void)advance();
+                const bool is_cube = !is_word(current(), "ROLLUP");
                 (void)advance();
-                auto* rollup = this->template create_node<RollupClause>();
+                std::vector<SQLNode*> items;
                 for (auto* item : stmt->group_by) {
                     if (is_grouping_construct(item)) {
-                        error("WITH ROLLUP cannot be combined with ROLLUP, CUBE or GROUPING SETS");
+                        error("WITH ROLLUP and WITH CUBE cannot be combined with ROLLUP, CUBE or GROUPING SETS");
                     }
-                    rollup->expressions.push_back(item);
+                    items.push_back(item);
                 }
-                stmt->group_by.assign(1, rollup);
+                if (is_cube) {
+                    auto* cube = this->template create_node<CubeClause>();
+                    cube->expressions = std::move(items);
+                    stmt->group_by.assign(1, cube);
+                } else {
+                    auto* rollup = this->template create_node<RollupClause>();
+                    rollup->expressions = std::move(items);
+                    stmt->group_by.assign(1, rollup);
+                }
             }
         }
 
@@ -1758,7 +1848,9 @@ public:
 
             // Wrap in LATERAL node if we saw APPLY keyword
             if (saw_apply) {
-                right_table = this->template create_node<LateralJoin>(right_table);
+                auto* lateral_node = this->template create_node<LateralJoin>(right_table);
+                lateral_node->apply = true;
+                right_table = lateral_node;
             }
 
             SQLNode* condition = nullptr;
@@ -2000,6 +2092,20 @@ public:
         return result;
     }
 
+    /// SQL Server: OUTPUT INSERTED.a, DELETED.b [INTO @table_var | table [(columns)]]
+    void parse_output_clause(std::vector<SQLNode*>& output, OutputInto& into) {
+        if (!match(TK::OUTPUT)) return;
+        output = parse_select_list();
+        if (match(TK::INTO)) {
+            if (check(TK::PARAMETER)) {
+                into.variable = advance().text;
+            } else {
+                into.table = parse_table_ref();
+            }
+            if (check(TK::LPAREN)) into.columns = parse_identifier_list();
+        }
+    }
+
     /// Parse INSERT statement
     InsertStmt* parse_insert() {
         auto stmt = this->template create_node<InsertStmt>();
@@ -2013,6 +2119,8 @@ public:
         if (match(TK::LPAREN)) {
             stmt->columns = parse_column_names_after_paren();
         }
+
+        parse_output_clause(stmt->output, stmt->output_into);
 
         // VALUES or SELECT
         if (check(TK::SELECT) || check(TK::WITH)) {
@@ -2097,6 +2205,8 @@ public:
             stmt->assignments.push_back({column, value});
         } while (match(TK::COMMA));
 
+        parse_output_clause(stmt->output, stmt->output_into);
+
         // Optional FROM clause (PostgreSQL extension)
         if (match(TK::FROM)) {
             stmt->from = parse_from_clause();
@@ -2123,6 +2233,8 @@ public:
         // Table name
         stmt->table = parse_table_ref();
 
+        parse_output_clause(stmt->output, stmt->output_into);
+
         // Optional USING clause (PostgreSQL)
         if (match(TK::USING)) {
             stmt->using_clause = parse_from_clause();
@@ -2140,93 +2252,86 @@ public:
         return stmt;
     }
 
-    /// Parse MERGE statement (simplified)
+    /// MERGE INTO t [AS] a USING (table | subquery) [AS] b ON cond  and any number of
+    /// WHEN [NOT] MATCHED [BY TARGET | BY SOURCE] [AND cond] THEN UPDATE SET ... | DELETE | INSERT [(cols)] VALUES (...)
     MergeStmt* parse_merge() {
         auto stmt = this->template create_node<MergeStmt>();
         expect(TK::MERGE);
-        expect(TK::INTO);
+        (void)match(TK::INTO);
 
-        // Target table
         stmt->target = parse_table_ref();
-
-        // Optional table alias (e.g., MERGE INTO target_table t)
-        if (check(TK::IDENTIFIER) && !check(TK::USING)) {
-            (void)advance();  // Skip alias
+        if (match(TK::AS)) {
+            stmt->target->alias = advance().text;
+        } else if (check(TK::IDENTIFIER)) {
+            stmt->target->alias = advance().text;
         }
 
         expect(TK::USING);
-
-        // Source (table or subquery)
         stmt->source = parse_table_or_subquery();
-
-        // Optional table alias (e.g., USING source_table s)
-        if (check(TK::IDENTIFIER) && !check(TK::ON)) {
-            (void)advance();  // Skip alias
-        }
 
         expect(TK::ON);
         stmt->on_condition = parse_expression();
 
-        // WHEN MATCHED/NOT MATCHED clauses (simplified - just parse first one)
-        if (check(TK::WHEN)) {
+        while (check(TK::WHEN)) {
             (void)advance();
-
-            bool matched = false;
+            MergeWhen when;
             if (match(TK::MATCHED)) {
-                matched = true;
-            } else if (match(TK::NOT)) {
+                when.kind = MergeWhen::Kind::MATCHED;
+            } else {
+                expect(TK::NOT);
                 expect(TK::MATCHED);
-                matched = false;
+                when.kind = MergeWhen::Kind::NOT_MATCHED;
+                if (match(TK::BY)) {
+                    if (is_word(current(), "SOURCE")) {
+                        (void)advance();
+                        when.kind = MergeWhen::Kind::NOT_MATCHED_BY_SOURCE;
+                    } else if (is_word(current(), "TARGET")) {
+                        (void)advance();
+                        when.by_target_written = true;
+                    } else {
+                        error("Expected SOURCE or TARGET after BY");
+                    }
+                }
             }
-
+            if (match(TK::AND)) when.condition = parse_expression();
             expect(TK::THEN);
 
-            // Action: UPDATE SET ... or INSERT ...
-            if (check(TK::UPDATE) && matched) {
+            if (check(TK::UPDATE) && when.kind != MergeWhen::Kind::NOT_MATCHED) {
                 (void)advance();
                 expect(TK::SET);
-                // Parse SET assignments
+                when.action = MergeWhen::Action::UPDATE;
                 do {
-                    if (!check(TK::IDENTIFIER)) {
-                        error("Expected column name");
-                    }
+                    if (!at_name()) error("Expected column name");
                     std::string_view col = advance().text;
-
-                    // Handle qualified column name: table.column (e.g., t.value)
-                    if (match(TK::DOT)) {
-                        // Allow keywords as column names
-                        if (check(TK::LPAREN) || check(TK::RPAREN) || check(TK::COMMA) ||
-                            check(TK::SEMICOLON) || check(TK::EOF_TOKEN)) {
-                            error("Expected column name after '.'");
-                        }
-                        col = advance().text;  // Use the column name, discard table qualifier
+                    // t.value: the table in front of the column is dropped, the column is in the target
+                    while (match(TK::DOT)) {
+                        if (!at_name()) error("Expected column name after '.'");
+                        col = advance().text;
                     }
-
                     expect(TK::EQ);
-                    auto val = parse_expression();
-                    stmt->update_assignments.push_back({col, val});
+                    when.assignments.push_back({col, parse_expression()});
                 } while (match(TK::COMMA));
-            } else if (check(TK::INSERT) && !matched) {
+            } else if (check(TK::DELETE) && when.kind != MergeWhen::Kind::NOT_MATCHED) {
                 (void)advance();
-                // INSERT (columns) VALUES (values)
-                if (match(TK::LPAREN)) {
-                    do {
-                        if (check(TK::IDENTIFIER)) {
-                            stmt->insert_columns.push_back(advance().text);
-                        }
-                    } while (match(TK::COMMA));
-                    expect(TK::RPAREN);
-                }
-
+                when.action = MergeWhen::Action::DELETE;
+            } else if (check(TK::INSERT) && when.kind == MergeWhen::Kind::NOT_MATCHED) {
+                (void)advance();
+                when.action = MergeWhen::Action::INSERT;
+                if (match(TK::LPAREN)) when.insert_columns = parse_column_names_after_paren();
                 expect(TK::VALUES);
                 expect(TK::LPAREN);
                 do {
-                    stmt->insert_values.push_back(parse_expression());
+                    when.insert_values.push_back(parse_expression());
                 } while (match(TK::COMMA));
                 expect(TK::RPAREN);
+            } else {
+                error("Expected UPDATE SET, DELETE or INSERT after THEN");
             }
+            stmt->whens.push_back(std::move(when));
         }
+        if (stmt->whens.empty()) error("Expected WHEN in MERGE");
 
+        parse_output_clause(stmt->output, stmt->output_into);
         return stmt;
     }
 
@@ -2268,7 +2373,7 @@ public:
         }
 
         if (check(TK::TABLE)) {
-            return parse_create_table(is_temporary, is_global);
+            return parse_create_table(is_temporary, is_global, or_replace);
         } else if (check(TK::VIEW)) {
             return parse_create_view(or_replace);
         } else if (check(TK::INDEX)) {
@@ -2292,12 +2397,14 @@ public:
     }
 
     /// Parse CREATE TABLE (simplified for now)
-    CreateTableStmt* parse_create_table(bool is_temporary = false, bool is_global = false) {
+    CreateTableStmt* parse_create_table(bool is_temporary = false, bool is_global = false, bool or_replace = false) {
         auto stmt = this->template create_node<CreateTableStmt>();
         expect(TK::TABLE);
 
         // Set temporary flag
         stmt->temporary = is_temporary;
+        stmt->global_temporary = is_global;
+        stmt->or_replace = or_replace;
 
         // IF NOT EXISTS?
         if (match(TK::IF)) {
@@ -2413,10 +2520,8 @@ public:
         expect(TK::AS);
         stmt->query = static_cast<SelectStmt*>(parse_select());
 
-        // Skip SEGMENTED BY and ALL NODES clauses
-        while (!check(TK::SEMICOLON) && !is_eof()) {
-            (void)advance();
-        }
+        // SEGMENTED BY and ALL NODES are kept as text that was not understood
+        keep_unread(stmt);
 
         return stmt;
     }
@@ -2435,10 +2540,7 @@ public:
 
         // ON table
         if (match(TK::ON)) {
-            // Skip rest - we just need to parse without errors
-            while (!check(TK::SEMICOLON) && !is_eof()) {
-                (void)advance();
-            }
+            keep_unread(stmt);
         }
 
         return stmt;
@@ -2573,10 +2675,8 @@ public:
             if (check(TK::IDENTIFIER)) {
                 col_def->type = advance().text;
             }
-            // Skip remaining column constraints
-            while (!check(TK::SEMICOLON) && !check(TK::COMMA) && !is_eof()) {
-                (void)advance();
-            }
+            // Constraints and defaults of the column are kept as text that was not understood
+            keep_unread(stmt, true);
             stmt->column_def = col_def;
 
         } else if (check(TK::DROP)) {
@@ -2614,10 +2714,7 @@ public:
                 if (check(TK::IDENTIFIER)) {
                     col_def->type = advance().text;
                 }
-                // Skip remaining column constraints
-                while (!check(TK::SEMICOLON) && !check(TK::COMMA) && !is_eof()) {
-                    (void)advance();
-                }
+                keep_unread(stmt, true);
                 stmt->column_def = col_def;
 
             } else if (keyword == "RENAME" || keyword == "rename") {
@@ -3584,12 +3681,12 @@ public:
     TruncateStmt* parse_optimize() {
         // OPTIMIZE table ZORDER BY (col) (Databricks) - use TruncateStmt as generic container
         auto stmt = this->template create_node<TruncateStmt>();
+        const size_t start = this->pos_;
         expect(TK::OPTIMIZE);
         stmt->table = parse_table_ref();
-        // Skip ZORDER BY clause for now
-        while (!check(TK::SEMICOLON) && !is_eof()) {
-            (void)advance();
-        }
+        keep_unread(stmt);
+        // It is not a TRUNCATE: the whole statement is text that cannot be written
+        mark_statement_unread(stmt, start);
         return stmt;
     }
 
@@ -3607,11 +3704,15 @@ public:
     TruncateStmt* parse_cache_table() {
         // CACHE TABLE table (Spark) - use TruncateStmt as generic container
         auto stmt = this->template create_node<TruncateStmt>();
+        const size_t start = this->pos_;
         if (check(TK::IDENTIFIER) && (current().text == "CACHE" || current().text == "cache")) {
             (void)advance();  // consume CACHE
         }
         expect(TK::TABLE);
         stmt->table = parse_table_ref();
+        keep_unread(stmt);
+        // It is not a TRUNCATE: the whole statement is text that cannot be written
+        mark_statement_unread(stmt, start);
         return stmt;
     }
 
@@ -4090,6 +4191,14 @@ public:
         if (check(TK::IDENTIFIER)) {
             stmt->cursor_name = advance().text;
         }
+        if (match(TK::LPAREN)) {
+            if (!check(TK::RPAREN)) {
+                do {
+                    stmt->args.push_back(parse_expression());
+                } while (match(TK::COMMA));
+            }
+            expect(TK::RPAREN);
+        }
 
         return stmt;
     }
@@ -4256,6 +4365,7 @@ public:
 
         // Body: BEGIN ... END or just a statement
         if (check(TK::BEGIN)) {
+            const size_t body_start = this->pos_;
             (void)advance();
             int depth = 1;
             while (depth > 0 && !is_eof()) {
@@ -4264,11 +4374,9 @@ public:
                 if (depth > 0) (void)advance();
             }
             expect(TK::END);
+            mark_statement_unread(stmt, body_start);  // the body is not read
         } else {
-            // Single statement - skip for now
-            while (!check(TK::SEMICOLON) && !is_eof()) {
-                (void)advance();
-            }
+            keep_unread(stmt);  // the body is not read
         }
 
         return stmt;
@@ -4325,6 +4433,7 @@ public:
 
         // OPTIONS clause (simplified - just skip for now)
         if (check(TK::IDENTIFIER) && (current().text == "OPTIONS" || current().text == "options")) {
+            const size_t options_start = this->pos_;
             (void)advance();
             if (match(TK::LPAREN)) {
                 int paren_depth = 1;
@@ -4335,6 +4444,7 @@ public:
                 }
                 expect(TK::RPAREN);
             }
+            mark_statement_unread(stmt, options_start);  // OPTIONS is not read
         }
 
         // AS SELECT ...
@@ -4373,6 +4483,8 @@ public:
     }
 
 private:
+    bool loop_reader_ = false;  // the caller reads statements in a loop (at_end) or with parse_script
+
     // ========================================================================
     // Lifetime-Safe Tokenization Helper
     // ========================================================================

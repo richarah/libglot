@@ -4,6 +4,7 @@
 #include "dialect_traits.h"
 #include "ast_nodes.h"
 #include "grammar.h"
+#include <deque>
 #include <optional>
 #include <vector>
 #include <sstream>
@@ -59,8 +60,26 @@ public:
     // Main Visitor Dispatch (Required by GeneratorBase)
     // ========================================================================
 
+    /// Statements separated by semicolons, as read by SQLParser::parse_script().
+    std::string generate_script(const std::vector<SQLNode*>& statements) {
+        std::string out;
+        for (auto* stmt : statements) {
+            this->reset();
+            if (!out.empty()) out += "; ";
+            out += this->generate(stmt);
+        }
+        return out;
+    }
+
     void visit(SQLNode* node) {
         if (!node) return;
+        if (!node->unparsed_tail.empty()) {
+            throw GenerateError(node->tail_is_statements
+                ? "text after the first statement is not part of it (use parse_script for several statements): "
+                    + std::string(node->unparsed_tail)
+                : "part of the statement was not understood and cannot be written: "
+                    + std::string(node->unparsed_tail));
+        }
 
         switch (node->type) {
             // ================================================================
@@ -559,7 +578,28 @@ private:
     /// While a SQL Server OUTPUT list is written: INSERTED or DELETED, written in front of every column.
     const char* output_prefix_ = nullptr;
 
+    /// Written in an OUTPUT list: INSERTED.a and DELETED.a as they are, or without the INSERTED. and DELETED.
+    /// when the list becomes a RETURNING list.
+    bool output_keep_pseudo_ = false;
+    bool output_strip_pseudo_ = false;
+
+    /// "INSERTED" or "DELETED" when the name is one of them, otherwise empty
+    [[nodiscard]] static std::string pseudo_table(std::string_view name) {
+        const auto n = lower_name(name);
+        if (n == "inserted") return "INSERTED";
+        if (n == "deleted") return "DELETED";
+        return {};
+    }
+
     void visit_column(Column* col) {
+        if ((output_keep_pseudo_ || output_strip_pseudo_) && !pseudo_table(col->table).empty()) {
+            if (output_keep_pseudo_) {
+                this->write(pseudo_table(col->table));
+                write('.');
+            }
+            write_identifier(col->column);
+            return;
+        }
         if (output_prefix_) {
             this->write(output_prefix_);
             write('.');
@@ -589,6 +629,13 @@ private:
 
         if (val == "FALSE") {
             this->write(this->features().false_literal);
+            return;
+        }
+
+        // CURRENT_TIMESTAMP, CURRENT_DATE and CURRENT_TIME are the current time, not the text
+        if (val == "CURRENT_TIMESTAMP" || val == "CURRENT_DATE" || val == "CURRENT_TIME") {
+            if (this->dialect() == SQLDialect::SQLServer && val != "CURRENT_TIMESTAMP") unsupported(std::string(val));
+            this->write(val);
             return;
         }
 
@@ -895,8 +942,7 @@ private:
     /// How many subqueries and CTEs the node being written is inside
     int query_depth_ = 0;
 
-    void write_select(SelectStmt* stmt) {
-        // WITH clause (CTEs)
+    void write_with_clause(SelectStmt* stmt) {
         if (stmt->with && !stmt->with->ctes.empty()) {
             this->write("WITH");
             if (stmt->with->recursive) {
@@ -909,6 +955,27 @@ private:
             });
             this->space();
         }
+    }
+
+    void write_qualify_clause(SelectStmt* stmt) {
+        this->space();
+        this->write("QUALIFY");
+        this->space();
+        visit(stmt->qualify->condition);
+    }
+
+    void write_select(SelectStmt* stmt) {
+        if (stmt->qualify && !supports_qualify(this->dialect())) {
+            write_qualify_as_subquery(stmt);
+            return;
+        }
+        if (!stmt->into_variables.empty()) unsupported("SELECT ... INTO a variable");
+        const bool has_into = stmt->into_table != nullptr;
+        if (has_into && select_into_style(this->dialect()) != SelectIntoStyle::Keep) {
+            write_select_into_as_create_table(stmt);
+            return;
+        }
+        write_with_clause(stmt);
 
         this->write("SELECT");
 
@@ -932,6 +999,11 @@ private:
         this->write_list(stmt->columns, [this](SQLNode* col) {
             visit(col);
         });
+
+        if (stmt->into_table) {
+            this->write(" INTO ");
+            write_into_table_name(stmt->into_table);
+        }
 
         // FROM clause
         if (stmt->from) {
@@ -965,6 +1037,8 @@ private:
             visit(stmt->having);
         }
 
+        if (stmt->qualify && qualify_before_window(this->dialect())) write_qualify_clause(stmt);
+
         // WINDOW clause. A dialect without one has every window written where OVER name is used.
         if (!stmt->windows.empty() && supports_window_clause(this->dialect())) {
             this->write(" WINDOW ");
@@ -974,6 +1048,8 @@ private:
                 visit_window_spec(window.spec);
             });
         }
+
+        if (stmt->qualify && !qualify_before_window(this->dialect())) write_qualify_clause(stmt);
 
         // ORDER BY clause
         if (!stmt->order_by.empty()) {
@@ -988,6 +1064,165 @@ private:
         write_row_limit(stmt);
 
         write_lock_clause(stmt);
+    }
+
+    /// Window functions of a QUALIFY condition that are written as columns of the subquery
+    std::vector<std::pair<const SQLNode*, std::string>> qualify_columns_;
+
+    /// A name for the output column of a select item, empty when it has none that an outer query can use
+    [[nodiscard]] static std::string_view output_name(SQLNode* item) {
+        if (item->type == SQLNodeKind::COLUMN) return static_cast<Column*>(item)->column;
+        if (item->type == SQLNodeKind::ALIAS) return static_cast<Alias*>(item)->alias;
+        return {};
+    }
+
+    /// Finds the window functions of a QUALIFY condition. The condition may only compare window functions
+    /// with numbers, strings and the names of output columns, joined by AND, OR and NOT.
+    void collect_qualify_windows(SQLNode* node, const std::vector<std::string>& outputs,
+                                 std::vector<WindowFunction*>& found) {
+        if (!node) unsupported("QUALIFY (condition)");
+        switch (node->type) {
+            case SQLNodeKind::WINDOW_FUNCTION:
+                found.push_back(static_cast<WindowFunction*>(node));
+                return;
+            case SQLNodeKind::LITERAL:
+            case SQLNodeKind::PARAMETER:
+                return;
+            case SQLNodeKind::COLUMN: {
+                auto* col = static_cast<Column*>(node);
+                if (!col->table.empty()) unsupported("QUALIFY on a qualified column (it cannot be rewritten as a subquery)");
+                const auto name = lower_name(col->column);
+                for (const auto& out : outputs) if (out == name) return;
+                unsupported("QUALIFY on a column that is not selected (it cannot be rewritten as a subquery)");
+            }
+            case SQLNodeKind::BINARY_OP: {
+                auto* op = static_cast<BinaryOp*>(node);
+                switch (op->op) {
+                    case TK::AND: case TK::OR: case TK::EQ: case TK::NEQ: case TK::LT: case TK::LTE:
+                    case TK::GT: case TK::GTE:
+                        break;
+                    default:
+                        unsupported("QUALIFY with this condition (it cannot be rewritten as a subquery)");
+                }
+                collect_qualify_windows(op->left, outputs, found);
+                collect_qualify_windows(op->right, outputs, found);
+                return;
+            }
+            case SQLNodeKind::UNARY_OP: {
+                auto* op = static_cast<UnaryOp*>(node);
+                if (op->op != TK::NOT) unsupported("QUALIFY with this condition (it cannot be rewritten as a subquery)");
+                collect_qualify_windows(op->operand, outputs, found);
+                return;
+            }
+            default:
+                unsupported("QUALIFY with this condition (it cannot be rewritten as a subquery)");
+        }
+    }
+
+    /// SELECT cols FROM (SELECT cols, <window> AS "_qualify" FROM ... WHERE ...) AS "_q" WHERE <condition>
+    void write_qualify_as_subquery(SelectStmt* stmt) {
+        if (!qualify_rewrite_allowed(this->dialect())) unsupported("QUALIFY");
+        if (stmt->distinct || !stmt->distinct_on.empty() || !stmt->group_by.empty() || stmt->having ||
+            !stmt->lock_mode.empty() || stmt->columns.empty()) {
+            unsupported("QUALIFY (only a plain list of columns can be rewritten as a subquery)");
+        }
+        std::vector<std::string> outputs;
+        std::vector<std::string_view> names;
+        for (auto* col : stmt->columns) {
+            const auto name = output_name(col);
+            if (name.empty()) unsupported("QUALIFY (every selected item needs a column name or alias to be rewritten as a subquery)");
+            outputs.push_back(lower_name(name));
+            names.push_back(name);
+        }
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            for (size_t j = i + 1; j < outputs.size(); ++j) {
+                if (outputs[i] == outputs[j]) unsupported("QUALIFY (two selected columns have the same name)");
+            }
+        }
+        std::vector<WindowFunction*> windows;
+        collect_qualify_windows(stmt->qualify->condition, outputs, windows);
+        for (auto* item : stmt->order_by) {
+            if (item->expr->type == SQLNodeKind::LITERAL) continue;
+            if (item->expr->type == SQLNodeKind::COLUMN) {
+                auto* col = static_cast<Column*>(item->expr);
+                if (col->table.empty()) {
+                    const auto name = lower_name(col->column);
+                    bool found = false;
+                    for (const auto& out : outputs) found = found || out == name;
+                    if (found) continue;
+                }
+            }
+            unsupported("QUALIFY with ORDER BY on something that is not a selected column");
+        }
+
+        std::vector<std::string> window_names;
+        window_names.reserve(windows.size());
+        std::deque<Alias> window_items;
+        for (size_t i = 0; i < windows.size(); ++i) {
+            window_names.push_back(i == 0 ? "_qualify" : "_qualify" + std::to_string(i + 1));
+            window_items.emplace_back(windows[i], window_names.back());
+        }
+
+        write_with_clause(stmt);
+        SelectStmt inner;
+        inner.columns = stmt->columns;
+        inner.from = stmt->from;
+        inner.where = stmt->where;
+        inner.windows = stmt->windows;
+        for (auto& item : window_items) inner.columns.push_back(&item);
+
+        SelectStmt outer;
+        outer.limit = stmt->limit;
+        outer.offset = stmt->offset;
+        outer.limit_percent = stmt->limit_percent;
+        outer.limit_with_ties = stmt->limit_with_ties;
+
+        this->write("SELECT");
+        write_row_limit_prefix(&outer);
+        this->space();
+        this->write_list(names, [this](std::string_view name) { write_identifier(name); });
+        this->write(" FROM (");
+        ++query_depth_;
+        window_scopes_.push_back(&stmt->windows);
+        write_select(&inner);
+        window_scopes_.pop_back();
+        --query_depth_;
+        this->write(')');
+        write_table_alias("_q");
+        this->write(" WHERE ");
+        const auto saved = qualify_columns_.size();
+        for (size_t i = 0; i < windows.size(); ++i) qualify_columns_.emplace_back(windows[i], window_names[i]);
+        visit(stmt->qualify->condition);
+        qualify_columns_.resize(saved);
+        if (!stmt->order_by.empty()) {
+            this->write(" ORDER BY ");
+            this->write_list(stmt->order_by, [this](OrderByItem* item) { visit(item); });
+        }
+        write_row_limit(&outer);
+    }
+
+    /// How many set operations (UNION ...) the SELECT that is written is a part of
+    int set_operation_depth_ = 0;
+
+    /// SELECT a INTO t FROM x is CREATE TABLE t AS SELECT a FROM x where there is no SELECT ... INTO
+    void write_select_into_as_create_table(SelectStmt* stmt) {
+        if (select_into_style(this->dialect()) == SelectIntoStyle::None) unsupported("SELECT ... INTO");
+        if (query_depth_ > 0 || set_operation_depth_ > 0) unsupported("SELECT ... INTO inside another query");
+        TableRef* table = stmt->into_table;
+        if (!table->table.empty() && table->table[0] == '#') {
+            unsupported("local temporary table " + std::string(table->table));
+        }
+        this->write("CREATE TABLE ");
+        visit(table);
+        this->write(" AS ");
+        stmt->into_table = nullptr;
+        try {
+            write_select(stmt);
+        } catch (...) {
+            stmt->into_table = table;
+            throw;
+        }
+        stmt->into_table = table;
     }
 
     /// FOR UPDATE and its relatives
@@ -1261,6 +1496,14 @@ private:
     // ========================================================================
 
     void visit_star(Star* star) {
+        if ((output_keep_pseudo_ || output_strip_pseudo_) && !pseudo_table(star->table).empty()) {
+            if (output_keep_pseudo_) {
+                this->write(pseudo_table(star->table));
+                this->write('.');
+            }
+            this->write('*');
+            return;
+        }
         if (output_prefix_) {
             this->write(output_prefix_);
             this->write(".*");
@@ -1632,6 +1875,12 @@ private:
     }
 
     void visit_window_function(WindowFunction* wf) {
+        for (const auto& [node, name] : qualify_columns_) {
+            if (node == wf) {
+                write_identifier(name);
+                return;
+            }
+        }
         if (!wf->order_by.empty() && agg_order_style(this->dialect()) != AggOrderStyle::Inside) {
             unsupported("ORDER BY inside " + std::string(wf->function_name) + "() used as a window function");
         }
@@ -1811,27 +2060,41 @@ private:
     // FROM Clause Visitors
     // ========================================================================
 
+    [[nodiscard]] static bool is_true_literal(SQLNode* node) {
+        if (!node || node->type != SQLNodeKind::LITERAL) return false;
+        return lower_name(static_cast<Literal*>(node)->value) == "true";
+    }
+
     void visit_join_clause(JoinClause* join) {
         visit(join->left_table);
         this->space();
 
-        // Check if right table is LATERAL - use APPLY syntax for SQL Server
-        bool is_lateral = (join->right_table && join->right_table->type == SQLNodeKind::LATERAL_JOIN);
+        // A subquery or function that uses columns on its left: LATERAL or APPLY
+        const bool is_lateral = (join->right_table && join->right_table->type == SQLNodeKind::LATERAL_JOIN);
         const auto dialect = this->dialect();
-
-        if (is_lateral && dialect == SQLDialect::SQLServer) {
-            // SQL Server uses CROSS APPLY or OUTER APPLY instead of LATERAL
+        const auto lateral = lateral_style(dialect);
+        if (is_lateral && lateral == LateralStyle::None) unsupported("LATERAL");
+        const bool no_condition = !join->condition || is_true_literal(join->condition);
+        // Oracle keeps APPLY where it was written, and uses it for a LEFT JOIN LATERAL that has no ON condition
+        const bool use_apply =
+            is_lateral && (lateral == LateralStyle::Apply ||
+                           (lateral == LateralStyle::ApplyOrLateral && no_condition && join->using_columns.empty() &&
+                            (static_cast<LateralJoin*>(join->right_table)->apply || join->join_type == JoinType::LEFT)));
+        if (use_apply) {
+            // APPLY has no ON condition: only a condition that is always true can be left out
+            if (!no_condition || !join->using_columns.empty() || join->natural) {
+                unsupported("LATERAL join with an ON or USING condition");
+            }
             if (join->join_type == JoinType::CROSS || join->join_type == JoinType::INNER) {
                 this->write("CROSS APPLY");
             } else if (join->join_type == JoinType::LEFT) {
                 this->write("OUTER APPLY");
             } else {
-                this->write("CROSS APPLY");  // Fallback
+                unsupported("RIGHT or FULL JOIN LATERAL");
             }
             this->space();
-            // For APPLY, don't output LATERAL keyword, just the subquery
-            auto* lateral = static_cast<LateralJoin*>(join->right_table);
-            visit(lateral->table_expr);
+            auto* lateral_node = static_cast<LateralJoin*>(join->right_table);
+            visit(lateral_node->table_expr);
         } else {
             // Standard JOIN syntax
             if (join->natural) {
@@ -1862,12 +2125,18 @@ private:
             this->space();
             visit(join->right_table);
 
-            // ON/USING condition
+            // ON/USING condition. LEFT JOIN LATERAL has one even when it is OUTER APPLY, which has none.
             if (join->condition) {
                 this->space();
                 this->write("ON");
                 this->space();
                 visit(join->condition);
+            } else if (is_lateral && join->using_columns.empty() &&
+                       (join->join_type == JoinType::LEFT || join->join_type == JoinType::RIGHT ||
+                        join->join_type == JoinType::FULL || join->join_type == JoinType::INNER)) {
+                Literal always_true("TRUE");
+                this->write(" ON ");
+                visit(&always_true);
             }
             if (!join->using_columns.empty()) {
                 if (!supports_join_using(dialect)) unsupported("JOIN ... USING");
@@ -1883,6 +2152,8 @@ private:
     // ========================================================================
 
     void visit_union_stmt(UnionStmt* union_stmt) {
+        ++set_operation_depth_;
+        struct Leave { int& depth; ~Leave() { --depth; } } leave{set_operation_depth_};
         visit(union_stmt->left);
         this->space();
         this->write("UNION");
@@ -1895,6 +2166,8 @@ private:
     }
 
     void visit_intersect_stmt(IntersectStmt* intersect) {
+        ++set_operation_depth_;
+        struct Leave { int& depth; ~Leave() { --depth; } } leave{set_operation_depth_};
         visit(intersect->left);
         this->space();
         this->write("INTERSECT");
@@ -1907,6 +2180,8 @@ private:
     }
 
     void visit_except_stmt(ExceptStmt* except) {
+        ++set_operation_depth_;
+        struct Leave { int& depth; ~Leave() { --depth; } } leave{set_operation_depth_};
         visit(except->left);
         this->space();
         this->write("EXCEPT");
@@ -1939,6 +2214,7 @@ private:
         }
 
         write_output_clause(stmt->returning, "INSERTED");
+        write_statement_output(stmt->output, stmt->output_into);
         this->space();
 
         // VALUES or SELECT
@@ -1958,6 +2234,8 @@ private:
 
         if (stmt->on_conflict) write_on_conflict(stmt);
         write_returning(stmt->returning, returning_syntax(this->dialect()).insert, "INSERT");
+        write_output_as_returning(stmt->output, stmt->output_into, returning_syntax(this->dialect()).insert,
+                                  "INSERTED", "INSERT");
     }
 
     /// ON CONFLICT [(a, b)] DO NOTHING | DO UPDATE SET ...
@@ -2012,6 +2290,64 @@ private:
         this->write_list(items, [this](SQLNode* item) { visit(item); });
     }
 
+    /// SQL Server: OUTPUT INSERTED.a, DELETED.b [INTO target [(columns)]]
+    void write_statement_output(const std::vector<SQLNode*>& items, const OutputInto& into) {
+        if (items.empty() || !uses_output_clause()) return;
+        this->write(" OUTPUT ");
+        output_keep_pseudo_ = true;
+        this->write_list(items, [this](SQLNode* item) { visit(item); });
+        output_keep_pseudo_ = false;
+        if (into.present()) {
+            this->write(" INTO ");
+            if (!into.variable.empty()) {
+                this->write(into.variable);
+            } else {
+                write_into_table_name(into.table);
+            }
+            if (!into.columns.empty()) {
+                this->write(" (");
+                this->write_list(into.columns, [this](std::string_view col) { write_identifier(col); });
+                this->write(')');
+            }
+        }
+    }
+
+    /// Other databases: RETURNING, when every column of the OUTPUT list is from the one table (INSERTED for
+    /// INSERT and UPDATE, DELETED for DELETE) and there is no INTO.
+    void write_output_as_returning(const std::vector<SQLNode*>& items, const OutputInto& into, bool supported,
+                                   const char* pseudo, const char* statement) {
+        if (items.empty() || uses_output_clause()) return;
+        if (!supported) unsupported(std::string("OUTPUT for ") + statement);
+        if (into.present()) unsupported("OUTPUT ... INTO");
+        for (auto* item : items) {
+            SQLNode* expr = item->type == SQLNodeKind::ALIAS ? static_cast<Alias*>(item)->expr : item;
+            std::string_view table;
+            if (expr && expr->type == SQLNodeKind::COLUMN) table = static_cast<Column*>(expr)->table;
+            else if (expr && expr->type == SQLNodeKind::STAR) table = static_cast<Star*>(expr)->table;
+            else unsupported("OUTPUT that is more than INSERTED or DELETED columns");
+            if (pseudo_table(table) != pseudo) {
+                unsupported(std::string("OUTPUT of ") + (std::string(pseudo) == "INSERTED" ? "DELETED" : "INSERTED") +
+                            " columns in " + statement);
+            }
+        }
+        this->write(" RETURNING ");
+        output_strip_pseudo_ = true;
+        this->write_list(items, [this](SQLNode* item) { visit(item); });
+        output_strip_pseudo_ = false;
+    }
+
+    /// A table that gets rows from INTO. SQL Server writes a #temporary name as it is, others have no such table.
+    void write_into_table_name(TableRef* table) {
+        if (!table->table.empty() && table->table[0] == '#') {
+            if (this->dialect() != SQLDialect::SQLServer && this->dialect() != SQLDialect::AzureSynapse) {
+                unsupported("local temporary table " + std::string(table->table));
+            }
+            this->write(table->table);
+            return;
+        }
+        visit(table);
+    }
+
     void visit_update_stmt(UpdateStmt* stmt) {
         this->write("UPDATE");
         this->space();
@@ -2030,6 +2366,7 @@ private:
         });
 
         write_output_clause(stmt->returning, "INSERTED");
+        write_statement_output(stmt->output, stmt->output_into);
 
         // FROM clause (PostgreSQL)
         if (stmt->from) {
@@ -2048,6 +2385,8 @@ private:
         }
 
         write_returning(stmt->returning, returning_syntax(this->dialect()).update, "UPDATE");
+        write_output_as_returning(stmt->output, stmt->output_into, returning_syntax(this->dialect()).update,
+                                  "INSERTED", "UPDATE");
     }
 
     void visit_delete_stmt(DeleteStmt* stmt) {
@@ -2055,6 +2394,7 @@ private:
         this->space();
         visit(stmt->table);
         write_output_clause(stmt->returning, "DELETED");
+        write_statement_output(stmt->output, stmt->output_into);
 
         // USING clause (PostgreSQL)
         if (stmt->using_clause) {
@@ -2073,57 +2413,87 @@ private:
         }
 
         write_returning(stmt->returning, returning_syntax(this->dialect()).deletes, "DELETE");
+        write_output_as_returning(stmt->output, stmt->output_into, returning_syntax(this->dialect()).deletes,
+                                  "DELETED", "DELETE");
     }
 
     void visit_merge_stmt(MergeStmt* stmt) {
-        this->write("MERGE INTO");
-        this->space();
+        const auto syntax = merge_syntax(this->dialect());
+        if (!syntax.merge) unsupported("MERGE");
+        if (!stmt->output.empty() && !uses_output_clause()) unsupported("OUTPUT for MERGE");
+        if (syntax.oracle_form) check_oracle_merge(stmt);
+
+        this->write("MERGE INTO ");
         visit(stmt->target);
-        this->space();
-        this->write("USING");
-        this->space();
+        this->write(" USING ");
         visit(stmt->source);
-        this->space();
-        this->write("ON");
-        this->space();
+        this->write(" ON ");
+        if (syntax.oracle_form) this->write('(');
         visit(stmt->on_condition);
+        if (syntax.oracle_form) this->write(')');
 
-        // WHEN MATCHED (UPDATE) - assignments are std::pair<string_view, SQLNode*>
-        if (!stmt->update_assignments.empty()) {
-            this->space();
-            this->write("WHEN MATCHED THEN UPDATE SET");
-            this->space();
-            this->write_list(stmt->update_assignments, [this](const auto& assign) {
-                write_identifier(assign.first);  // column name
-                this->space();
-                this->write('=');
-                this->space();
-                visit(assign.second);  // value
-            });
-        }
-
-        // WHEN NOT MATCHED (INSERT)
-        if (!stmt->insert_values.empty()) {
-            this->space();
-            this->write("WHEN NOT MATCHED THEN INSERT");
-
-            if (!stmt->insert_columns.empty()) {
-                this->space();
-                this->write('(');
-                this->write_list(stmt->insert_columns, [this](std::string_view col) {
-                    write_identifier(col);
-                });
-                this->write(')');
+        for (const auto& when : stmt->whens) {
+            this->write(" WHEN ");
+            switch (when.kind) {
+                case MergeWhen::Kind::MATCHED:
+                    this->write("MATCHED");
+                    break;
+                case MergeWhen::Kind::NOT_MATCHED:
+                    this->write("NOT MATCHED");
+                    // BY TARGET is what NOT MATCHED means, so it is left out where it is not accepted
+                    if (when.by_target_written && syntax.by_target_keyword) this->write(" BY TARGET");
+                    break;
+                case MergeWhen::Kind::NOT_MATCHED_BY_SOURCE:
+                    if (!syntax.by_source) unsupported("WHEN NOT MATCHED BY SOURCE");
+                    this->write("NOT MATCHED BY SOURCE");
+                    break;
             }
+            if (when.condition && !syntax.oracle_form) {
+                this->write(" AND ");
+                visit(when.condition);
+            }
+            this->write(" THEN ");
+            switch (when.action) {
+                case MergeWhen::Action::UPDATE:
+                    this->write("UPDATE SET ");
+                    this->write_list(when.assignments, [this](const auto& assign) {
+                        write_identifier(assign.first);
+                        this->write(" = ");
+                        visit(assign.second);
+                    });
+                    break;
+                case MergeWhen::Action::DELETE:
+                    this->write("DELETE");
+                    break;
+                case MergeWhen::Action::INSERT:
+                    this->write("INSERT");
+                    if (!when.insert_columns.empty()) {
+                        this->write(" (");
+                        this->write_list(when.insert_columns, [this](std::string_view col) { write_identifier(col); });
+                        this->write(')');
+                    }
+                    this->write(" VALUES (");
+                    this->write_list(when.insert_values, [this](SQLNode* val) { visit(val); });
+                    this->write(')');
+                    break;
+            }
+            if (when.condition && syntax.oracle_form) {
+                this->write(" WHERE ");
+                visit(when.condition);
+            }
+        }
+        write_statement_output(stmt->output, stmt->output_into);
+    }
 
-            this->space();
-            this->write("VALUES");
-            this->space();
-            this->write('(');
-            this->write_list(stmt->insert_values, [this](SQLNode* val) {
-                visit(val);
-            });
-            this->write(')');
+    /// Oracle has one UPDATE clause and one INSERT clause, a condition is a WHERE, and no DELETE action
+    void check_oracle_merge(MergeStmt* stmt) {
+        int updates = 0;
+        int inserts = 0;
+        for (const auto& when : stmt->whens) {
+            if (when.kind == MergeWhen::Kind::NOT_MATCHED_BY_SOURCE) unsupported("WHEN NOT MATCHED BY SOURCE");
+            if (when.action == MergeWhen::Action::DELETE) unsupported("MERGE ... THEN DELETE");
+            if (when.action == MergeWhen::Action::UPDATE && ++updates > 1) unsupported("several WHEN MATCHED clauses");
+            if (when.action == MergeWhen::Action::INSERT && ++inserts > 1) unsupported("several WHEN NOT MATCHED clauses");
         }
     }
 
@@ -2138,8 +2508,15 @@ private:
     // ========================================================================
 
     void visit_create_table_stmt(CreateTableStmt* stmt) {
+        if (!stmt->as_select && stmt->columns.empty()) unsupported("CREATE TABLE with column definitions (column definitions are not supported yet)");
+        if (stmt->or_replace && !supports_create_or_replace_table(this->dialect())) unsupported("CREATE OR REPLACE TABLE");
+        if (stmt->global_temporary && this->dialect() != SQLDialect::Oracle && !is_postgres_family(this->dialect())) {
+            unsupported("GLOBAL TEMPORARY table");
+        }
         this->write("CREATE");
         this->space();
+        if (stmt->or_replace) this->write("OR REPLACE ");
+        if (stmt->global_temporary) this->write("GLOBAL ");
 
         if (stmt->temporary) {
             this->write("TEMPORARY");
@@ -2162,12 +2539,8 @@ private:
             this->write("AS");
             this->space();
             visit(stmt->as_select);
-        } else {
-            // For now, emit a simplified placeholder
-            // Full column definition support would go here
-            this->space();
-            this->write("(...)");
         }
+        // Column definitions are a later phase: until they are read, the statement is not written
     }
 
     void visit_create_view_stmt(CreateViewStmt* stmt) {
@@ -3601,6 +3974,14 @@ private:
         this->space();
         // Cursor names in OPEN are not quoted
         this->write(stmt->cursor_name);
+        if (!stmt->args.empty()) {
+            this->write("(");
+            for (size_t i = 0; i < stmt->args.size(); ++i) {
+                if (i) this->write(", ");
+                visit(stmt->args[i]);
+            }
+            this->write(")");
+        }
     }
 
     void visit_fetch_cursor_stmt(FetchCursorStmt* stmt) {
