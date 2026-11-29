@@ -69,6 +69,7 @@ struct SQLGrammarSpec {
             // Comparison (precedence 12)
             {TK::EQ, 12, Associativity::LEFT},         // =
             {TK::NEQ, 12, Associativity::LEFT},        // <>, !=
+            {TK::NULL_SAFE_EQ, 12, Associativity::LEFT}, // <=> (same as IS NOT DISTINCT FROM)
             {TK::LT, 12, Associativity::LEFT},         // <
             {TK::LTE, 12, Associativity::LEFT},        // <=
             {TK::GT, 12, Associativity::LEFT},         // >

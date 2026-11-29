@@ -501,6 +501,156 @@ enum class ArrayLiteralStyle : uint8_t {
     }
 }
 
+
+/// ============================================================================
+/// Query features that only some dialects have
+/// ============================================================================
+
+/// a IS [NOT] DISTINCT FROM b: the comparison that treats two NULLs as equal
+enum class DistinctFromStyle : uint8_t {
+    Native,      ///< a IS DISTINCT FROM b
+    NullSafeEq,  ///< NOT (a <=> b)
+    IsOperator,  ///< a IS NOT b
+    None
+};
+
+[[nodiscard]] constexpr DistinctFromStyle distinct_from_style(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::ANSI: case SQLDialect::DuckDB: case SQLDialect::Snowflake: case SQLDialect::BigQuery:
+        case SQLDialect::Presto: case SQLDialect::Trino: case SQLDialect::Athena: case SQLDialect::H2:
+        case SQLDialect::HSQLDB: case SQLDialect::Firebird:
+            return DistinctFromStyle::Native;
+        case SQLDialect::SparkSQL: case SQLDialect::Databricks: case SQLDialect::Hive:
+            return DistinctFromStyle::NullSafeEq;
+        case SQLDialect::SQLite:
+            return DistinctFromStyle::IsOperator;
+        default:
+            if (is_postgres_family(d)) return DistinctFromStyle::Native;
+            if (is_mysql_family(d)) return DistinctFromStyle::NullSafeEq;
+            return DistinctFromStyle::None;
+    }
+}
+
+/// SELECT DISTINCT ON (a, b) ...
+[[nodiscard]] constexpr bool supports_distinct_on(SQLDialect d) noexcept {
+    return is_postgres_family(d) || d == SQLDialect::DuckDB;
+}
+
+/// WINDOW w AS (...) after HAVING. Dialects not listed write the window inline where OVER w is used.
+[[nodiscard]] constexpr bool supports_window_clause(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::ANSI: case SQLDialect::SQLite: case SQLDialect::DuckDB: case SQLDialect::BigQuery:
+        case SQLDialect::Snowflake: case SQLDialect::Redshift: case SQLDialect::ClickHouse:
+        case SQLDialect::SparkSQL: case SQLDialect::Databricks: case SQLDialect::Hive: case SQLDialect::Vertica:
+        case SQLDialect::H2: case SQLDialect::MariaDB: case SQLDialect::MySQL: case SQLDialect::TiDB:
+            return true;
+        default:
+            return is_postgres_family(d);
+    }
+}
+
+/// How a dialect can have a VALUES list as a table
+enum class ValuesStyle : uint8_t {
+    Standard,  ///< (VALUES (1, 'a'), (2, 'b')) AS v(x, y)
+    MySqlRow,  ///< (VALUES ROW(1, 'a'), ROW(2, 'b')) AS v(x, y)
+    None
+};
+
+[[nodiscard]] constexpr ValuesStyle values_style(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::Oracle: case SQLDialect::BigQuery: case SQLDialect::ClickHouse: case SQLDialect::Teradata:
+        case SQLDialect::Spanner: case SQLDialect::Hive: case SQLDialect::Impala:
+            return ValuesStyle::None;
+        default:
+            return is_mysql_family(d) ? ValuesStyle::MySqlRow : ValuesStyle::Standard;
+    }
+}
+
+/// VALUES (1, 2) as a statement of its own
+[[nodiscard]] constexpr bool supports_values_statement(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::ANSI: case SQLDialect::SQLite: case SQLDialect::DuckDB: case SQLDialect::DB2:
+        case SQLDialect::H2: case SQLDialect::HSQLDB: case SQLDialect::Presto: case SQLDialect::Trino:
+        case SQLDialect::Athena: case SQLDialect::SparkSQL: case SQLDialect::Databricks:
+            return true;
+        default:
+            return is_postgres_family(d) || is_mysql_family(d);
+    }
+}
+
+/// How a dialect writes an aggregate that sorts its input: string_agg(a, ',' ORDER BY b)
+enum class AggOrderStyle : uint8_t {
+    Inside,       ///< string_agg(a, ',' ORDER BY b)
+    GroupConcat,  ///< GROUP_CONCAT(a ORDER BY b SEPARATOR ',')
+    WithinGroup,  ///< STRING_AGG(a, ',') WITHIN GROUP (ORDER BY b)
+    ListAgg,      ///< LISTAGG(a, ',') WITHIN GROUP (ORDER BY b)
+    SqliteGroupConcat,  ///< group_concat(a, ',' ORDER BY b)
+    None
+};
+
+[[nodiscard]] constexpr AggOrderStyle agg_order_style(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::ANSI: case SQLDialect::DuckDB: case SQLDialect::BigQuery: case SQLDialect::H2:
+        case SQLDialect::HSQLDB:
+            return AggOrderStyle::Inside;
+        case SQLDialect::SQLServer: case SQLDialect::AzureSynapse:
+            return AggOrderStyle::WithinGroup;
+        case SQLDialect::Oracle: case SQLDialect::DB2: case SQLDialect::Snowflake: case SQLDialect::Redshift:
+            return AggOrderStyle::ListAgg;
+        case SQLDialect::SQLite:
+            return AggOrderStyle::SqliteGroupConcat;
+        default:
+            if (is_postgres_family(d)) return AggOrderStyle::Inside;
+            if (is_mysql_family(d)) return AggOrderStyle::GroupConcat;
+            return AggOrderStyle::None;
+    }
+}
+
+/// BETWEEN SYMMETRIC l AND h
+[[nodiscard]] constexpr bool supports_between_symmetric(SQLDialect d) noexcept {
+    return d == SQLDialect::ANSI || is_postgres_family(d);
+}
+
+/// How a dialect writes an interval literal
+enum class IntervalStyle : uint8_t {
+    StringLiteral,  ///< INTERVAL '1 day'
+    NumberUnit,     ///< INTERVAL 1 DAY
+    QuotedUnit,     ///< INTERVAL '1' DAY
+    None
+};
+
+[[nodiscard]] constexpr IntervalStyle interval_style(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::ANSI: case SQLDialect::DuckDB: case SQLDialect::Snowflake: case SQLDialect::Redshift:
+        case SQLDialect::Trino: case SQLDialect::Presto: case SQLDialect::Athena: case SQLDialect::SparkSQL:
+        case SQLDialect::Databricks: case SQLDialect::Vertica: case SQLDialect::H2: case SQLDialect::HSQLDB:
+            return IntervalStyle::StringLiteral;
+        case SQLDialect::BigQuery: case SQLDialect::ClickHouse:
+            return IntervalStyle::NumberUnit;
+        case SQLDialect::Oracle: case SQLDialect::Teradata:
+            return IntervalStyle::QuotedUnit;
+        default:
+            if (is_postgres_family(d)) return IntervalStyle::StringLiteral;
+            if (is_mysql_family(d)) return IntervalStyle::NumberUnit;
+            return IntervalStyle::None;
+    }
+}
+
+/// ARRAY(SELECT ...)
+[[nodiscard]] constexpr bool supports_array_subquery(SQLDialect d) noexcept {
+    return d == SQLDialect::BigQuery || is_postgres_family(d);
+}
+
+/// a[1:2]
+[[nodiscard]] constexpr bool supports_array_slice(SQLDialect d) noexcept {
+    return d == SQLDialect::DuckDB || is_postgres_family(d);
+}
+
+/// UPSERT INTO
+[[nodiscard]] constexpr bool supports_upsert_statement(SQLDialect d) noexcept {
+    return d == SQLDialect::CockroachDB;
+}
+
 // ============================================================================
 /// Verify Concept Satisfaction
 /// ============================================================================

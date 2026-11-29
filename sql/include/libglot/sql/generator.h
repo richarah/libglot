@@ -4,6 +4,8 @@
 #include "dialect_traits.h"
 #include "ast_nodes.h"
 #include "grammar.h"
+#include <optional>
+#include <vector>
 #include <sstream>
 #include <cctype>
 #include <stdexcept>
@@ -150,6 +152,10 @@ public:
 
             case SQLNodeKind::ARRAY_LITERAL:
                 visit_array_literal(static_cast<ArrayLiteral*>(node));
+                break;
+
+            case SQLNodeKind::INTERVAL_EXPR:
+                visit_interval_expr(static_cast<IntervalExpr*>(node));
                 break;
 
             case SQLNodeKind::ARRAY_INDEX:
@@ -511,21 +517,38 @@ public:
     // Dialect-Aware Identifier Quoting (Override from Base)
     // ========================================================================
 
+    /// A name as the target database quotes it. A name read with quotes ("a", `a`, [a]) comes in with
+    /// them and is written with the quotes of the target. A quote inside the name is doubled.
     void write_identifier(std::string_view ident) {
         const auto& feat = this->features();
         const char quote = feat.identifier_quote;
 
-        if (quote == '[') {
-            // SQL Server style: [identifier]
-            this->write('[');
-            this->write(ident);
-            this->write(']');
+        std::string name;
+        bool quoted = false;
+        if (ident.size() >= 2 && ((ident.front() == '"' && ident.back() == '"') ||
+                                  (ident.front() == '`' && ident.back() == '`') ||
+                                  (ident.front() == '[' && ident.back() == ']'))) {
+            const char open_quote = ident.front();
+            ident = ident.substr(1, ident.size() - 2);
+            quoted = true;
+            for (size_t i = 0; i < ident.size(); ++i) {
+                name += ident[i];
+                // a doubled quote inside the name is one quote
+                if (open_quote != '[' && ident[i] == open_quote && i + 1 < ident.size() && ident[i + 1] == open_quote) ++i;
+                if (open_quote == '[' && ident[i] == ']' && i + 1 < ident.size() && ident[i + 1] == ']') ++i;
+            }
         } else {
-            // Standard/MySQL/Postgres style: "identifier" or `identifier`
-            this->write(quote);
-            this->write(ident);
-            this->write(quote);
+            name = std::string(ident);
         }
+        (void)quoted;
+
+        const char close = quote == '[' ? ']' : quote;
+        this->write(quote);
+        for (char c : name) {
+            this->write(c);
+            if (c == close) this->write(c);  // "a""b", `a``b`, [a]]b]
+        }
+        this->write(close);
     }
 
     // ========================================================================
@@ -544,7 +567,7 @@ private:
             return;
         }
         if (!col->table.empty()) {
-            write_identifier(col->table);
+            write_qualified_name(col->table);
             write('.');
         }
         write_identifier(col->column);
@@ -617,7 +640,7 @@ private:
             case TK::OR: return kPrecOr;
             case TK::AND: return kPrecAnd;
             case TK::IS: return kPrecIs;
-            case TK::EQ: case TK::NEQ: case TK::LT: case TK::LTE: case TK::GT: case TK::GTE:
+            case TK::EQ: case TK::NEQ: case TK::LT: case TK::LTE: case TK::GT: case TK::GTE: case TK::NULL_SAFE_EQ:
             case TK::LIKE: case TK::ILIKE: case TK::AT_GT: case TK::LT_AT: case TK::QUESTION:
                 return kPrecComparison;
             case TK::PLUS: case TK::MINUS: case TK::CONCAT:
@@ -629,14 +652,29 @@ private:
         }
     }
 
-    [[nodiscard]] static int precedence_of(const SQLNode* node) noexcept {
+    [[nodiscard]] int precedence_of(const SQLNode* node) const noexcept {
         if (!node) return kPrecAtom;
         switch (node->type) {
-            case SQLNodeKind::BINARY_OP:
-                return binary_precedence(static_cast<const BinaryOp*>(node)->op);
+            case SQLNodeKind::BINARY_OP: {
+                const auto* binary = static_cast<const BinaryOp*>(node);
+                if (binary->op == TK::NULL_SAFE_EQ) {
+                    const auto style = distinct_from_style(this->dialect());
+                    if (binary->negated && style == DistinctFromStyle::NullSafeEq) return kPrecNot;  // NOT (a <=> b)
+                    if (style == DistinctFromStyle::Native) return kPrecIs;
+                    return kPrecComparison;
+                }
+                return binary_precedence(binary->op);
+            }
+            case SQLNodeKind::BETWEEN_EXPR: {
+                const auto* between = static_cast<const BetweenExpr*>(node);
+                if (between->symmetry == BetweenExpr::Symmetry::Symmetric &&
+                    !supports_between_symmetric(this->dialect())) {
+                    return kPrecAtom;  // written in parentheses
+                }
+                return kPrecComparison;
+            }
             case SQLNodeKind::UNARY_OP:
                 return static_cast<const UnaryOp*>(node)->op == TK::NOT ? kPrecNot : kPrecSign;
-            case SQLNodeKind::BETWEEN_EXPR:
             case SQLNodeKind::IN_EXPR:
             case SQLNodeKind::REGEX_MATCH:
             case SQLNodeKind::ANY_EXPR:
@@ -658,7 +696,35 @@ private:
         }
     }
 
+    /// a IS [NOT] DISTINCT FROM b, which MySQL writes a <=> b and SQLite a IS b
+    void write_distinct_from(BinaryOp* op) {
+        const bool distinct = op->negated;  // IS DISTINCT FROM; otherwise IS NOT DISTINCT FROM
+        const auto style = distinct_from_style(this->dialect());
+        if (style == DistinctFromStyle::None) unsupported(distinct ? "IS DISTINCT FROM" : "IS NOT DISTINCT FROM");
+        if (style == DistinctFromStyle::NullSafeEq && distinct) this->write("NOT (");
+        write_operand(op->left, kPrecComparison + 1);
+        this->space();
+        switch (style) {
+            case DistinctFromStyle::Native:
+                this->write(distinct ? "IS DISTINCT FROM" : "IS NOT DISTINCT FROM");
+                break;
+            case DistinctFromStyle::NullSafeEq:
+                this->write("<=>");
+                break;
+            default:
+                this->write(distinct ? "IS NOT" : "IS");
+                break;
+        }
+        this->space();
+        write_operand(op->right, kPrecComparison + 1);
+        if (style == DistinctFromStyle::NullSafeEq && distinct) this->write(')');
+    }
+
     void visit_binary_op(BinaryOp* op) {
+        if (op->op == TK::NULL_SAFE_EQ) {
+            write_distinct_from(op);
+            return;
+        }
         // ILIKE polyfill for MySQL: transform ILIKE to LOWER(col) LIKE LOWER(pattern)
         if (op->op == TK::ILIKE && this->dialect() == SQLDialect::MySQL) {
             this->write("LOWER");
@@ -728,9 +794,9 @@ private:
     }
 
     /// Column names after a table alias: AS x(a, b)
-    void write_alias_columns(const std::vector<std::string_view>& columns) {
+    void write_alias_columns(const std::vector<std::string_view>& columns, bool always_allowed = false) {
         if (columns.empty()) return;
-        if (!supports_alias_columns(this->dialect())) unsupported("column names after a table alias");
+        if (!always_allowed && !supports_alias_columns(this->dialect())) unsupported("column names after a table alias");
         this->space();
         this->write('(');
         this->write_list(columns, [this](std::string_view col) { write_identifier(col); });
@@ -749,6 +815,10 @@ private:
     void visit_table_ref(TableRef* tbl) {
         if (!tbl->database.empty()) {
             write_identifier(tbl->database);
+            this->write('.');
+        }
+        if (!tbl->schema.empty()) {
+            write_identifier(tbl->schema);
             this->write('.');
         }
         write_identifier(tbl->table);
@@ -815,6 +885,17 @@ private:
     }
 
     void visit_select_stmt(SelectStmt* stmt) {
+        window_scopes_.push_back(&stmt->windows);
+        write_select(stmt);
+        window_scopes_.pop_back();
+    }
+
+    /// The named windows of the SELECT that is written, innermost last
+    std::vector<const std::vector<NamedWindow>*> window_scopes_;
+    /// How many subqueries and CTEs the node being written is inside
+    int query_depth_ = 0;
+
+    void write_select(SelectStmt* stmt) {
         // WITH clause (CTEs)
         if (stmt->with && !stmt->with->ctes.empty()) {
             this->write("WITH");
@@ -835,6 +916,12 @@ private:
         if (stmt->distinct) {
             this->space();
             this->write("DISTINCT");
+            if (!stmt->distinct_on.empty()) {
+                if (!supports_distinct_on(this->dialect())) unsupported("DISTINCT ON");
+                this->write(" ON (");
+                this->write_list(stmt->distinct_on, [this](SQLNode* expr) { visit(expr); });
+                this->write(')');
+            }
         }
 
         write_row_limit_prefix(stmt);
@@ -878,6 +965,16 @@ private:
             visit(stmt->having);
         }
 
+        // WINDOW clause. A dialect without one has every window written where OVER name is used.
+        if (!stmt->windows.empty() && supports_window_clause(this->dialect())) {
+            this->write(" WINDOW ");
+            this->write_list(stmt->windows, [this](const NamedWindow& window) {
+                write_identifier(window.name);
+                this->write(" AS ");
+                visit_window_spec(window.spec);
+            });
+        }
+
         // ORDER BY clause
         if (!stmt->order_by.empty()) {
             this->space();
@@ -918,15 +1015,26 @@ private:
         }
     }
 
-    /// A name that may have dots: a.b
+    /// A name that may have dots: a.b. A dot inside quotes belongs to the name.
     void write_qualified_name(std::string_view name) {
         size_t start = 0;
-        while (true) {
-            const size_t dot = name.find('.', start);
-            write_identifier(name.substr(start, dot == std::string_view::npos ? dot : dot - start));
-            if (dot == std::string_view::npos) break;
-            this->write('.');
-            start = dot + 1;
+        char open_quote = 0;
+        for (size_t i = 0; i <= name.size(); ++i) {
+            if (i < name.size()) {
+                const char c = name[i];
+                if (open_quote) {
+                    if (c == (open_quote == '[' ? ']' : open_quote)) open_quote = 0;
+                    continue;
+                }
+                if (c == '"' || c == '`' || c == '[') {
+                    open_quote = c;
+                    continue;
+                }
+                if (c != '.') continue;
+            }
+            write_identifier(name.substr(start, i - start));
+            if (i < name.size()) this->write('.');
+            start = i + 1;
         }
     }
 
@@ -1159,7 +1267,7 @@ private:
             return;
         }
         if (!star->table.empty()) {
-            write_identifier(star->table);
+            write_qualified_name(star->table);
             this->write('.');
         }
         this->write('*');
@@ -1209,6 +1317,12 @@ private:
             this->write(')');
             return;
         }
+        if (!func->order_by.empty() || func->separator) {
+            if (!func->within_group.empty()) unsupported("ORDER BY inside an aggregate together with WITHIN GROUP");
+            write_ordered_aggregate(func);
+            write_filter(func->filter);
+            return;
+        }
         bool grouping_id = false;
         if (is_grouping_function(func->name)) {
             const auto g = grouping_syntax(this->dialect());
@@ -1236,6 +1350,135 @@ private:
             this->write(')');
         }
         write_filter(func->filter);
+    }
+
+    [[nodiscard]] static bool name_is(std::string_view name, std::string_view upper_word) noexcept {
+        if (name.size() != upper_word.size()) return false;
+        for (size_t i = 0; i < name.size(); ++i) {
+            if (std::toupper(static_cast<unsigned char>(name[i])) != upper_word[i]) return false;
+        }
+        return true;
+    }
+
+    void write_order_by_items(const std::vector<SQLNode*>& items) {
+        this->write("ORDER BY ");
+        this->write_list(items, [this](SQLNode* item) { visit(item); });
+    }
+
+    /// An aggregate that sorts its input: string_agg(a, ',' ORDER BY b), array_agg(a ORDER BY b),
+    /// GROUP_CONCAT(a ORDER BY b SEPARATOR ',')
+    void write_ordered_aggregate(FunctionCall* func) {
+        const auto style = agg_order_style(this->dialect());
+        const bool string_agg = name_is(func->name, "STRING_AGG");
+        const bool group_concat = name_is(func->name, "GROUP_CONCAT");
+        const std::string name_text = std::string(func->name);
+        if (style == AggOrderStyle::None) unsupported("ORDER BY inside " + name_text + "()");
+
+        if (!string_agg && !group_concat) {
+            // Any other aggregate: only where ORDER BY goes inside the call
+            if (style != AggOrderStyle::Inside) unsupported("ORDER BY inside " + name_text + "()");
+            this->write(func->name);
+            this->write('(');
+            if (func->distinct) this->write("DISTINCT ");
+            this->write_list(func->args, [this](SQLNode* arg) { visit(arg); });
+            this->write(' ');
+            write_order_by_items(func->order_by);
+            this->write(')');
+            return;
+        }
+
+        // string_agg(value, separator) and GROUP_CONCAT(value [SEPARATOR separator]), or
+        // group_concat(value, separator)
+        SQLNode* value = nullptr;
+        SQLNode* separator = func->separator;
+        if (string_agg && func->args.size() == 2 && !separator) {
+            value = func->args[0];
+            separator = func->args[1];
+        } else if (group_concat && func->args.size() == 1) {
+            value = func->args[0];
+        } else if (group_concat && func->args.size() == 2 && !separator) {
+            value = func->args[0];
+            separator = func->args[1];
+        } else {
+            unsupported(name_text + "() with this argument list and ORDER BY or SEPARATOR");
+        }
+        const bool ordered = !func->order_by.empty();
+        auto write_separator_default = [this]() { this->write("','"); };
+        auto write_value = [&]() {
+            if (func->distinct) this->write("DISTINCT ");
+            visit(value);
+        };
+
+        switch (style) {
+            case AggOrderStyle::Inside: {
+                if (this->dialect() != SQLDialect::PostgreSQL && !is_postgres_family(this->dialect()) &&
+                    this->dialect() != SQLDialect::DuckDB && this->dialect() != SQLDialect::BigQuery &&
+                    !string_agg) {
+                    unsupported("GROUP_CONCAT()");
+                }
+                this->write(string_agg ? func->name : std::string_view("STRING_AGG"));
+                this->write('(');
+                write_value();
+                this->write(", ");
+                if (separator) visit(separator); else write_separator_default();
+                if (ordered) {
+                    this->write(' ');
+                    write_order_by_items(func->order_by);
+                }
+                this->write(')');
+                break;
+            }
+            case AggOrderStyle::GroupConcat: {
+                if (separator && separator->type != SQLNodeKind::LITERAL) unsupported("GROUP_CONCAT() with a separator that is not a string");
+                this->write("GROUP_CONCAT(");
+                write_value();
+                if (ordered) {
+                    this->write(' ');
+                    write_order_by_items(func->order_by);
+                }
+                if (separator) {
+                    this->write(" SEPARATOR ");
+                    visit(separator);
+                }
+                this->write(')');
+                break;
+            }
+            case AggOrderStyle::SqliteGroupConcat: {
+                if (func->distinct && separator) unsupported("group_concat(DISTINCT ...) with a separator");
+                this->write("group_concat(");
+                write_value();
+                if (separator) {
+                    this->write(", ");
+                    visit(separator);
+                }
+                if (ordered) {
+                    this->write(' ');
+                    write_order_by_items(func->order_by);
+                }
+                this->write(')');
+                break;
+            }
+            case AggOrderStyle::WithinGroup:
+            case AggOrderStyle::ListAgg: {
+                const bool list_agg = style == AggOrderStyle::ListAgg;
+                if (func->distinct && (!list_agg || this->dialect() == SQLDialect::DB2)) {
+                    unsupported(std::string(list_agg ? "LISTAGG" : "STRING_AGG") + "(DISTINCT ...)");
+                }
+                this->write(list_agg ? "LISTAGG(" : "STRING_AGG(");
+                write_value();
+                this->write(", ");
+                if (separator) visit(separator); else write_separator_default();
+                this->write(')');
+                if (ordered) {
+                    this->write(" WITHIN GROUP (");
+                    write_order_by_items(func->order_by);
+                    this->write(')');
+                }
+                break;
+            }
+            default:
+                unsupported("ORDER BY inside " + name_text + "()");
+        }
     }
 
     /// FILTER (WHERE ...)
@@ -1309,6 +1552,21 @@ private:
     }
 
     void visit_between_expr(BetweenExpr* between) {
+        using Symmetry = BetweenExpr::Symmetry;
+        if (between->symmetry == Symmetry::Symmetric && !supports_between_symmetric(this->dialect())) {
+            // x BETWEEN SYMMETRIC l AND h is x BETWEEN l AND h OR x BETWEEN h AND l
+            this->write('(');
+            for (int pass = 0; pass < 2; ++pass) {
+                if (pass == 1) this->write(between->not_between ? " AND " : " OR ");
+                write_operand(between->expr, kPrecAdditive);
+                this->write(between->not_between ? " NOT BETWEEN " : " BETWEEN ");
+                write_operand(pass == 0 ? between->lower : between->upper, kPrecAdditive);
+                this->write(" AND ");
+                write_operand(pass == 0 ? between->upper : between->lower, kPrecAdditive);
+            }
+            this->write(')');
+            return;
+        }
         write_operand(between->expr, kPrecAdditive);
         this->space();
         if (between->not_between) {
@@ -1317,6 +1575,9 @@ private:
         }
         this->write("BETWEEN");
         this->space();
+        if (supports_between_symmetric(this->dialect()) && between->symmetry != Symmetry::None) {
+            this->write(between->symmetry == Symmetry::Symmetric ? "SYMMETRIC " : "ASYMMETRIC ");
+        }
         write_operand(between->lower, kPrecAdditive);
         this->space();
         this->write("AND");
@@ -1352,23 +1613,39 @@ private:
     }
 
     void visit_subquery_expr(SubqueryExpr* subquery) {
+        if (subquery->array) {
+            if (!supports_array_subquery(this->dialect())) unsupported("ARRAY(SELECT ...)");
+            this->write("ARRAY");
+        }
         this->write('(');
+        ++query_depth_;
         visit(subquery->query);
+        --query_depth_;
         this->write(')');
         // A subquery in FROM or JOIN keeps its alias, or x.a points at nothing
         if (!subquery->alias.empty()) {
             write_table_alias(subquery->alias);
-            write_alias_columns(subquery->alias_columns);
+            const bool values_list = subquery->query && subquery->query->type == SQLNodeKind::VALUES_CLAUSE &&
+                                     values_style(this->dialect()) == ValuesStyle::MySqlRow;
+            write_alias_columns(subquery->alias_columns, values_list);
         }
     }
 
     void visit_window_function(WindowFunction* wf) {
+        if (!wf->order_by.empty() && agg_order_style(this->dialect()) != AggOrderStyle::Inside) {
+            unsupported("ORDER BY inside " + std::string(wf->function_name) + "() used as a window function");
+        }
         this->write(wf->function_name);
         this->write('(');
+        if (wf->distinct) this->write("DISTINCT ");
 
         this->write_list(wf->args, [this](SQLNode* arg) {
             visit(arg);
         });
+        if (!wf->order_by.empty()) {
+            this->write(' ');
+            write_order_by_items(wf->order_by);
+        }
 
         this->write(')');
         write_filter(wf->filter);
@@ -1377,9 +1654,53 @@ private:
         this->space();
 
         if (wf->over) {
-            visit(wf->over);
+            if (!wf->over->base.empty() && !supports_window_clause(this->dialect())) {
+                // No WINDOW clause here: the window is written out where it is used
+                WindowSpec inlined;
+                resolve_window(*wf->over, inlined, 0);
+                visit_window_spec(&inlined);
+            } else if (wf->named_only) {
+                write_identifier(wf->over->base);
+            } else {
+                visit(wf->over);
+            }
         } else {
             this->write("()");
+        }
+    }
+
+    [[nodiscard]] static std::string lower_name(std::string_view name) {
+        if (name.size() >= 2 && (name.front() == '"' || name.front() == '`' || name.front() == '[')) {
+            name = name.substr(1, name.size() - 2);
+        }
+        std::string out(name);
+        for (auto& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return out;
+    }
+
+    /// Fills result with the window that spec names or extends, with everything the other windows say written in
+    void resolve_window(const WindowSpec& spec, WindowSpec& result, int depth) {
+        if (spec.base.empty()) {
+            result.partition_by = spec.partition_by;
+            result.order_by = spec.order_by;
+            result.frame = spec.frame;
+            return;
+        }
+        if (depth > 32 || window_scopes_.empty()) unsupported("window that cannot be written out");
+        const NamedWindow* found = nullptr;
+        for (const auto& window : *window_scopes_.back()) {
+            if (lower_name(window.name) == lower_name(spec.base)) found = &window;
+        }
+        if (!found) unsupported("window named " + std::string(spec.base) + " that is not defined in the query");
+        resolve_window(*found->spec, result, depth + 1);
+        if (!spec.partition_by.empty()) unsupported("PARTITION BY in a window that extends another window");
+        if (!spec.order_by.empty()) {
+            if (!result.order_by.empty()) unsupported("ORDER BY in a window that extends a window with an ORDER BY");
+            result.order_by = spec.order_by;
+        }
+        if (spec.frame) {
+            if (result.frame) unsupported("frame in a window that extends a window with a frame");
+            result.frame = spec.frame;
         }
     }
 
@@ -1388,8 +1709,14 @@ private:
 
         bool need_space = false;
 
+        if (!spec->base.empty()) {
+            write_identifier(spec->base);
+            need_space = true;
+        }
+
         // PARTITION BY
         if (!spec->partition_by.empty()) {
+            if (need_space) this->space();
             this->write("PARTITION BY");
             this->space();
             this->write_list(spec->partition_by, [this](SQLNode* expr) {
@@ -1596,7 +1923,8 @@ private:
     // ========================================================================
 
     void visit_insert_stmt(InsertStmt* stmt) {
-        this->write("INSERT INTO");
+        if (stmt->upsert && !supports_upsert_statement(this->dialect())) unsupported("UPSERT INTO");
+        this->write(stmt->upsert ? "UPSERT INTO" : "INSERT INTO");
         this->space();
         visit(stmt->table);
 
@@ -2057,10 +2385,137 @@ private:
         this->write(style == ArrayLiteralStyle::Function ? ')' : ']');
     }
 
+    /// Digits with an optional fraction
+    [[nodiscard]] static bool is_plain_number(std::string_view text) noexcept {
+        if (text.empty()) return false;
+        bool dot = false;
+        for (char c : text) {
+            if (c == '.' && !dot) { dot = true; continue; }
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    }
+
+    /// The text of a string literal without its quotes, when the node is one
+    [[nodiscard]] static std::optional<std::string> string_literal_text(const SQLNode* node) {
+        if (!node || node->type != SQLNodeKind::LITERAL) return std::nullopt;
+        std::string_view v = static_cast<const Literal*>(node)->value;
+        if (v.size() >= 2 && v.front() == '\'' && v.back() == '\'') return std::string(v.substr(1, v.size() - 2));
+        return std::nullopt;
+    }
+
+    [[nodiscard]] static std::string upper_text(std::string_view text) {
+        std::string out(text);
+        for (auto& c : out) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return out;
+    }
+
+    /// '1 day' or '1 DAYS' split into the number and the unit in upper case (singular)
+    [[nodiscard]] static bool split_number_unit(const std::string& text, std::string& number, std::string& unit) {
+        size_t i = 0;
+        while (i < text.size() && text[i] == ' ') ++i;
+        size_t start = i;
+        while (i < text.size() && ((text[i] >= '0' && text[i] <= '9') || text[i] == '.')) ++i;
+        number = text.substr(start, i - start);
+        while (i < text.size() && text[i] == ' ') ++i;
+        size_t unit_start = i;
+        while (i < text.size() && std::isalpha(static_cast<unsigned char>(text[i]))) ++i;
+        unit = upper_text(std::string_view(text).substr(unit_start, i - unit_start));
+        while (i < text.size() && text[i] == ' ') ++i;
+        if (i != text.size() || !is_plain_number(number) || unit.empty()) return false;
+        if (unit.size() > 3 && unit.back() == 'S') unit.pop_back();
+        for (const char* known : {"YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND",
+                                  "MILLISECOND", "MICROSECOND"}) {
+            if (unit == known) return true;
+        }
+        return false;
+    }
+
+    void visit_interval_expr(IntervalExpr* interval) {
+        const auto style = interval_style(this->dialect());
+        if (style == IntervalStyle::None) unsupported("INTERVAL literal");
+        const auto text = string_literal_text(interval->value);
+        const std::string unit(interval->unit);
+        const std::string unit_to(interval->unit_to);
+        if (style == IntervalStyle::StringLiteral) {
+            if (text) {
+                // INTERVAL '1 day' and INTERVAL '1' DAY are written as they were
+                this->write("INTERVAL '");
+                this->write(*text);
+                this->write('\'');
+                if (!unit.empty()) {
+                    this->write(' ');
+                    this->write(unit);
+                    if (!unit_to.empty()) this->write(" TO " + unit_to);
+                }
+                return;
+            }
+            // INTERVAL 7 DAY (MySQL) is INTERVAL '7 DAY'
+            if (interval->value && interval->value->type == SQLNodeKind::LITERAL && !unit.empty() && unit_to.empty() &&
+                is_plain_number(static_cast<Literal*>(interval->value)->value)) {
+                this->write("INTERVAL '");
+                this->write(static_cast<Literal*>(interval->value)->value);
+                this->write(' ');
+                this->write(unit);
+                this->write('\'');
+                return;
+            }
+            unsupported("INTERVAL with a value that is not a literal");
+        }
+        // INTERVAL 1 DAY and INTERVAL '1' DAY need the number and the unit apart
+        std::string number;
+        std::string use_unit = unit;
+        bool number_is_literal = false;
+        if (text && !unit.empty()) {
+            if (!is_plain_number(*text)) unsupported("INTERVAL with this text");
+            number = *text;
+            number_is_literal = true;
+        } else if (text) {
+            if (!split_number_unit(*text, number, use_unit)) unsupported("INTERVAL with this text");
+            number_is_literal = true;
+        } else if (interval->value && interval->value->type == SQLNodeKind::LITERAL &&
+                   is_plain_number(static_cast<Literal*>(interval->value)->value) && !unit.empty()) {
+            number = std::string(static_cast<Literal*>(interval->value)->value);
+            number_is_literal = true;
+        }
+        if (!unit_to.empty()) unsupported("INTERVAL with a range of units (" + unit + " TO " + unit_to + ")");
+        if (use_unit.empty()) unsupported("INTERVAL without a unit");
+        if (style == IntervalStyle::QuotedUnit) {
+            if (!number_is_literal) unsupported("INTERVAL with a value that is not a literal");
+            if (use_unit == "WEEK" || use_unit == "QUARTER" || use_unit == "MILLISECOND" || use_unit == "MICROSECOND") {
+                unsupported("INTERVAL " + use_unit);
+            }
+            this->write("INTERVAL '" + number + "' " + use_unit);
+            return;
+        }
+        // NumberUnit
+        this->write("INTERVAL ");
+        if (number_is_literal) {
+            this->write(number);
+        } else {
+            write_operand(interval->value, kPrecSign);
+        }
+        this->write(' ');
+        this->write(use_unit);
+    }
+
     void visit_array_index(ArrayIndex* idx) {
-        write_operand(idx->array, kPrecAtom);
+        // (ARRAY[1, 2])[1]: PostgreSQL takes a subscript only after a column, a subscript or a parenthesis
+        const bool bare = idx->array && (idx->array->type == SQLNodeKind::COLUMN || idx->array->type == SQLNodeKind::ARRAY_INDEX);
+        if (!bare && idx->array && (idx->array->type == SQLNodeKind::ARRAY_LITERAL || is_postgres_family(this->dialect()))) {
+            this->write('(');
+            visit(idx->array);
+            this->write(')');
+        } else {
+            write_operand(idx->array, kPrecAtom);
+        }
         this->write('[');
-        visit(idx->index);
+        if (idx->slice && !supports_array_slice(this->dialect())) unsupported("array slice");
+        if (idx->index) visit(idx->index);
+        if (idx->slice) {
+            this->write(':');
+            if (idx->upper) visit(idx->upper);
+        }
         this->write(']');
     }
 
@@ -2108,9 +2563,13 @@ private:
     }
 
     void visit_values_clause(ValuesClause* values) {
+        const auto style = values_style(this->dialect());
+        if (style == ValuesStyle::None) unsupported("VALUES list");
+        if (query_depth_ == 0 && !supports_values_statement(this->dialect())) unsupported("VALUES as a statement");
         this->write("VALUES");
         this->space();
-        this->write_list(values->rows, [this](const std::vector<SQLNode*>& row) {
+        this->write_list(values->rows, [this, style](const std::vector<SQLNode*>& row) {
+            if (style == ValuesStyle::MySqlRow) this->write("ROW");
             this->write('(');
             this->write_list(row, [this](SQLNode* val) {
                 visit(val);

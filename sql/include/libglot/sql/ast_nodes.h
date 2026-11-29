@@ -57,6 +57,7 @@ enum class SQLNodeKind : uint16_t {
     SUBQUERY_EXPR,    // (SELECT ...)
     ARRAY_LITERAL,    // [1, 2, 3]
     ARRAY_INDEX,      // array[index]
+    INTERVAL_EXPR,    // INTERVAL '1 day'
     JSON_EXPR,        // JSON operations (->, ->>, #>, #>>)
     REGEX_MATCH,      // REGEXP, RLIKE, SIMILAR TO
     ALIAS,            // expr AS alias
@@ -410,6 +411,7 @@ struct BinaryOp : SQLNode {
     SQLNode* left;
     SQLNode* right;
     SQLNode* escape = nullptr;  // LIKE / ILIKE ... ESCAPE char
+    bool negated = false;       // with op NULL_SAFE_EQ (IS NOT DISTINCT FROM, <=>): written IS DISTINCT FROM
 
     BinaryOp(libsqlglot::TokenType operation, SQLNode* l, SQLNode* r)
         : SQLNode(SQLNodeKind::BINARY_OP), op(operation), left(l), right(r) {}
@@ -433,6 +435,8 @@ struct FunctionCall : SQLNode {
     bool distinct;
     SQLNode* filter = nullptr;                // FILTER (WHERE ...)
     std::vector<SQLNode*> within_group;       // WITHIN GROUP (ORDER BY ...), OrderByItem nodes
+    std::vector<SQLNode*> order_by;           // ORDER BY inside the call: string_agg(a, ',' ORDER BY b), OrderByItem nodes
+    SQLNode* separator = nullptr;             // GROUP_CONCAT(a SEPARATOR ',')
 
     FunctionCall(std::string_view n, std::vector<SQLNode*> a, bool d = false)
         : SQLNode(SQLNodeKind::FUNCTION_CALL), name(n), args(std::move(a)), distinct(d) {}
@@ -476,6 +480,8 @@ struct BetweenExpr : SQLNode {
     SQLNode* lower;
     SQLNode* upper;
     bool not_between;
+    enum class Symmetry : uint8_t { None, Symmetric, Asymmetric };
+    Symmetry symmetry = Symmetry::None;  // BETWEEN SYMMETRIC / BETWEEN ASYMMETRIC
 
     BetweenExpr(SQLNode* e, SQLNode* l, SQLNode* u, bool neg = false)
         : SQLNode(SQLNodeKind::BETWEEN_EXPR), expr(e), lower(l), upper(u), not_between(neg) {}
@@ -520,6 +526,7 @@ struct SubqueryExpr : SQLNode {
     SQLNode* query;  // SelectStmt
     std::string_view alias;  // Optional alias (for subqueries in FROM clause)
     std::vector<std::string_view> alias_columns;  // Optional column names: AS x(a, b)
+    bool array = false;      // ARRAY(SELECT ...)
 
     explicit SubqueryExpr(SQLNode* q, std::string_view a = "")
         : SQLNode(SQLNodeKind::SUBQUERY_EXPR), query(q), alias(a) {}
@@ -535,7 +542,9 @@ struct ArrayLiteral : SQLNode {
 
 struct ArrayIndex : SQLNode {
     SQLNode* array;
-    SQLNode* index;
+    SQLNode* index;                // a[index], or the lower bound of a slice (nullptr when left out)
+    bool slice = false;            // a[lower:upper]
+    SQLNode* upper = nullptr;      // upper bound of a slice (nullptr when left out)
 
     ArrayIndex(SQLNode* arr, SQLNode* idx)
         : SQLNode(SQLNodeKind::ARRAY_INDEX), array(arr), index(idx) {}
@@ -581,6 +590,14 @@ struct CollateExpr : SQLNode {
         : SQLNode(SQLNodeKind::COLLATE_EXPR), expr(e), collation(c) {}
 };
 
+struct IntervalExpr : SQLNode {
+    SQLNode* value;               // '1 day', '1', 1 or an expression
+    std::string_view unit;        // DAY ... (empty when the text holds it)
+    std::string_view unit_to;     // DAY TO SECOND: SECOND
+
+    explicit IntervalExpr(SQLNode* v) : SQLNode(SQLNodeKind::INTERVAL_EXPR), value(v) {}
+};
+
 /// ============================================================================
 /// Window Functions
 /// ============================================================================
@@ -605,6 +622,7 @@ struct WindowSpec : SQLNode {
     std::vector<SQLNode*> partition_by;
     std::vector<SQLNode*> order_by;
     FrameClause* frame;
+    std::string_view base;  // OVER (w ORDER BY d): the named window this one extends; OVER w has only this
 
     WindowSpec()
         : SQLNode(SQLNodeKind::WINDOW_SPEC), frame(nullptr) {}
@@ -615,6 +633,9 @@ struct WindowFunction : SQLNode {
     std::vector<SQLNode*> args;
     WindowSpec* over;
     SQLNode* filter = nullptr;  // FILTER (WHERE ...)
+    bool distinct = false;      // count(DISTINCT a) OVER (...)
+    std::vector<SQLNode*> order_by;  // ORDER BY inside the call: string_agg(a, ',' ORDER BY b) OVER (...)
+    bool named_only = false;    // written OVER w, without parentheses
 
     WindowFunction(std::string_view fn, WindowSpec* w)
         : SQLNode(SQLNodeKind::WINDOW_FUNCTION), function_name(fn), over(w) {}
@@ -625,8 +646,8 @@ struct WindowFunction : SQLNode {
 /// ============================================================================
 
 struct TableRef : SQLNode {
-    std::string_view database;  // Optional
-    std::string_view schema;    // Optional
+    std::string_view database;  // Optional. With two names a.b this is a; with three a.b.c it is a
+    std::string_view schema;    // Optional. With three names a.b.c this is b and table is c
     std::string_view table;
     std::string_view alias;     // Optional
 
@@ -688,6 +709,11 @@ struct Tablesample : SQLNode {
 /// SELECT Components
 /// ============================================================================
 
+struct NamedWindow {
+    std::string_view name;
+    WindowSpec* spec;
+};
+
 struct SelectStmt : SQLNode {
     WithClause* with;                     // WITH clause (CTEs)
     std::vector<SQLNode*> columns;        // SELECT columns
@@ -700,6 +726,8 @@ struct SelectStmt : SQLNode {
     SQLNode* limit;                       // LIMIT
     SQLNode* offset;                      // OFFSET
     bool distinct;
+    std::vector<SQLNode*> distinct_on;    // DISTINCT ON (a, b)
+    std::vector<NamedWindow> windows;     // WINDOW w AS (...)
     bool limit_percent = false;           // TOP n PERCENT, FETCH FIRST n PERCENT ROWS
     bool limit_with_ties = false;         // TOP n WITH TIES, FETCH FIRST n ROWS WITH TIES
     std::string_view lock_mode;           // FOR UPDATE: "UPDATE", "NO KEY UPDATE", "SHARE", "KEY SHARE"; empty for none
@@ -714,9 +742,9 @@ struct SelectStmt : SQLNode {
 struct CTE : SQLNode {
     std::string_view name;
     std::vector<std::string_view> columns;  // Optional column list
-    SelectStmt* query;
+    SQLNode* query;  // SelectStmt, set operation, or ValuesClause
 
-    CTE(std::string_view n, SelectStmt* q)
+    CTE(std::string_view n, SQLNode* q)
         : SQLNode(SQLNodeKind::CTE), name(n), query(q) {}
 };
 
@@ -801,6 +829,7 @@ struct InsertStmt : SQLNode {
     std::vector<std::string_view> columns;          // Optional column list
     std::vector<std::vector<SQLNode*>> values;      // VALUES rows
     SelectStmt* select_query;                       // INSERT ... SELECT
+    bool upsert = false;                            // written UPSERT INTO
     bool on_conflict = false;                       // ON CONFLICT clause
     std::vector<std::string_view> conflict_columns; // ON CONFLICT (a, b)
     std::string_view conflict_constraint;           // ON CONFLICT ON CONSTRAINT name

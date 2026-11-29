@@ -43,10 +43,24 @@ public:
     // Top-Level Parsing Entry Point (Required by Base)
     // ========================================================================
 
+    /// One statement, and the semicolons after it. Several statements are read with
+    /// while (!parser.at_end()) parser.parse_top_level().
     SQLNode* parse_top_level() {
+        SQLNode* stmt = parse_statement();
+        while (match(TK::SEMICOLON)) {
+        }
+        return stmt;
+    }
+
+    /// True when no tokens are left, so there is no statement to read
+    [[nodiscard]] bool at_end() const noexcept { return this->is_eof(); }
+
+    SQLNode* parse_statement() {
         // Dispatch to appropriate statement parser
         if (check(TK::WITH) || check(TK::SELECT)) {
             return parse_select();
+        } else if (check(TK::VALUES)) {
+            return parse_values_clause();
         } else if (check(TK::INSERT)) {
             return parse_insert();
         } else if (check(TK::UPDATE)) {
@@ -143,8 +157,52 @@ public:
     // CRTP Customization Points (Required by ParserBase)
     // ========================================================================
 
-    /// Parse prefix expression (atomic terms and unary operators)
+    /// Parse prefix expression (atomic terms and unary operators), with any subscripts: a[1], a[1:2]
     [[nodiscard]] SQLNode* parse_prefix() {
+        SQLNode* base = parse_primary();
+        while (match(TK::LBRACKET)) {
+            base = parse_subscript(base);
+        }
+        return base;
+    }
+
+    /// After a[ : an index a[i] or a slice a[i:j], a[:j], a[i:]
+    SQLNode* parse_subscript(SQLNode* base) {
+        SQLNode* lower = nullptr;
+        SQLNode* upper = nullptr;
+        bool slice = false;
+        // The tokenizer reads :2 and :n as parameters, which here are the upper bound of a slice
+        auto slice_parameter = [&]() {
+            if (!check(TK::PARAMETER) || current().text.size() < 2 || current().text[0] != ':') return false;
+            std::string_view name = advance().text.substr(1);
+            bool digits = true;
+            for (char c : name) digits = digits && c >= '0' && c <= '9';
+            upper = digits ? static_cast<SQLNode*>(this->template create_node<Literal>(name))
+                           : static_cast<SQLNode*>(this->template create_node<Column>(name));
+            slice = true;
+            return true;
+        };
+        if (match(TK::COLON)) {
+            slice = true;
+        } else if (!slice_parameter()) {
+            lower = parse_expression();
+            if (match(TK::COLON)) {
+                slice = true;
+            } else {
+                (void)slice_parameter();
+            }
+        }
+        if (slice && !upper && !check(TK::RBRACKET)) {
+            upper = parse_expression();
+        }
+        expect(TK::RBRACKET);
+        auto* node = this->template create_node<ArrayIndex>(base, lower);
+        node->slice = slice;
+        node->upper = upper;
+        return node;
+    }
+
+    [[nodiscard]] SQLNode* parse_primary() {
         // CASE expression
         if (match(TK::CASE)) {
             return parse_case_expression();
@@ -191,6 +249,16 @@ public:
 
         // Array literal: ARRAY[1, 2, 3]
         // Note: The tokenizer may lex [elements] as a single quoted identifier token in SQL Server mode
+        if (check(TK::ARRAY) && peek(1).type == TK::LPAREN &&
+            (peek(2).type == TK::SELECT || peek(2).type == TK::WITH)) {
+            (void)advance();
+            (void)advance();
+            auto subquery = parse_select();
+            expect(TK::RPAREN);
+            auto* node = this->template create_node<SubqueryExpr>(subquery);
+            node->array = true;
+            return node;
+        }
         if (match(TK::ARRAY)) {
             // Check if we have a bracket-quoted identifier (SQL Server style) vs separate bracket tokens
             if (check(TK::IDENTIFIER) && current().text.starts_with('[') && current().text.ends_with(']')) {
@@ -336,25 +404,24 @@ public:
             return this->template create_node<Column>("TIME");
         }
 
-        // INTERVAL expressions: INTERVAL <value> <unit>
-        // Example: INTERVAL 7 DAY, INTERVAL '2 days' DAY TO SECOND
+        // INTERVAL 'text', INTERVAL 'n' UNIT, INTERVAL 'text' UNIT TO UNIT, INTERVAL n UNIT
         if (match(TK::INTERVAL)) {
-            // Parse the value (can be number or string). It binds tighter than any
-            // operator, so INTERVAL '1 day' AND x = 1 does not pull AND x = 1 inside.
+            // The value binds tighter than any operator, so INTERVAL '1 day' AND x = 1
+            // does not pull AND x = 1 inside.
             SQLNode* value = parse_expression(kSignOperandPrecedence);
-            // Parse the unit (DAY, HOUR, MINUTE, SECOND, YEAR, MONTH, etc.)
-            // The unit is typically an identifier
-            std::string_view unit = "";
-            if (check(TK::IDENTIFIER)) {
-                unit = advance().text;
+            auto* interval = this->template create_node<IntervalExpr>(value);
+            if (is_interval_unit(current())) {
+                interval->unit = copy_interval_unit(advance().text);
+                if (check(TK::LPAREN) && peek(1).type == TK::NUMBER && peek(2).type == TK::RPAREN) {
+                    error("Unsupported precision after an INTERVAL unit");
+                }
+                if (is_word(current(), "TO")) {
+                    (void)advance();
+                    if (!is_interval_unit(current())) error("Expected an interval unit after TO");
+                    interval->unit_to = copy_interval_unit(advance().text);
+                }
             }
-            // Create an interval expression node (we'll treat it as a function call for now)
-            std::vector<SQLNode*> args;
-            args.push_back(value);
-            if (!unit.empty()) {
-                args.push_back(this->template create_node<Literal>(unit));
-            }
-            return this->template create_node<FunctionCall>("INTERVAL", args);
+            return interval;
         }
 
         if (match(TK::CAST)) {
@@ -466,20 +533,29 @@ public:
                 return parse_function_call(name);
             }
 
-            // table.column or column.field (but not .. range operator)
+            // a.b, a.b.c, a.* and a.b.* (but not the .. range operator). The names in front of the last
+            // one stay together as one string with dots: Column("a.b", "c").
             if (check(TK::DOT) && !check_double_dot()) {
-                (void)advance();  // consume DOT
-                if (check(TK::STAR)) {
-                    (void)advance();  // Acknowledge nodiscard warning
-                    return this->template create_node<Star>(name);
+                std::string qualifier(name);
+                while (true) {
+                    (void)advance();  // consume DOT
+                    if (check(TK::STAR)) {
+                        (void)advance();
+                        return this->template create_node<Star>(this->arena().copy_source(qualifier));
+                    }
+                    // Allow keywords as column names (SQL permits this)
+                    if (check(TK::LPAREN) || check(TK::RPAREN) || check(TK::COMMA) ||
+                        check(TK::SEMICOLON) || check(TK::EOF_TOKEN)) {
+                        error("Expected column name after '.'");
+                    }
+                    auto next = advance();
+                    if (check(TK::DOT) && !check_double_dot()) {
+                        qualifier += ".";
+                        qualifier += std::string(next.text);
+                        continue;
+                    }
+                    return this->template create_node<Column>(this->arena().copy_source(qualifier), next.text);
                 }
-                // Allow keywords as column names (SQL permits this)
-                if (check(TK::LPAREN) || check(TK::RPAREN) || check(TK::COMMA) ||
-                    check(TK::SEMICOLON) || check(TK::EOF_TOKEN)) {
-                    error("Expected column name after '.'");
-                }
-                auto second = advance();
-                return this->template create_node<Column>(name, second.text);
             }
 
             // Just a column
@@ -487,6 +563,24 @@ public:
         }
 
         error("Expected expression");
+    }
+
+    /// YEAR, MONTH, DAY ... as the unit of an INTERVAL
+    [[nodiscard]] static bool is_interval_unit(const auto& tok) noexcept {
+        for (std::string_view unit : {"YEAR", "YEARS", "QUARTER", "MONTH", "MONTHS", "WEEK", "WEEKS", "DAY", "DAYS",
+                                      "HOUR", "HOURS", "MINUTE", "MINUTES", "SECOND", "SECONDS", "MILLISECOND",
+                                      "MICROSECOND"}) {
+            if (is_word(tok, unit)) return true;
+        }
+        return false;
+    }
+
+    /// The unit in upper case, in the arena
+    [[nodiscard]] std::string_view copy_interval_unit(std::string_view text) {
+        std::string upper(text);
+        for (auto& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (upper.size() > 3 && upper.back() == 'S') upper.pop_back();  // DAYS is DAY
+        return this->arena().copy_source(upper);
     }
 
     /// Type name of CAST and SAFE_CAST, up to the closing parenthesis of the call.
@@ -523,6 +617,7 @@ public:
     /// Precedence levels used for operands of unary operators (see grammar.h)
     static constexpr int kNotOperandPrecedence = 11;   // above AND and OR
     static constexpr int kSignOperandPrecedence = 15;  // above * / %
+    static constexpr int kIsPrecedence = 11;
     static constexpr int kComparisonPrecedence = 12;
     static constexpr int kBetweenBoundPrecedence = 13; // above comparisons
 
@@ -549,6 +644,19 @@ public:
             left = this->template create_node<CollateExpr>(left, name);
             return true;
         }
+        // expr IS [NOT] DISTINCT FROM expr. a <=> b is the same as a IS NOT DISTINCT FROM b.
+        if (check(TK::IS)) {
+            const size_t words = peek(1).type == TK::NOT ? 2 : 1;
+            if (peek(words).type == TK::DISTINCT && peek(words + 1).type == TK::FROM) {
+                if (kIsPrecedence < min_precedence) return false;
+                for (size_t i = 0; i < words + 2; ++i) (void)advance();
+                SQLNode* right = parse_expression(kComparisonPrecedence);
+                auto* node = this->template create_node<BinaryOp>(TK::NULL_SAFE_EQ, left, right);
+                node->negated = words == 1;
+                left = node;
+                return true;
+            }
+        }
         if (kComparisonPrecedence < min_precedence) {
             return false;
         }
@@ -574,18 +682,30 @@ public:
         const bool negated = check(TK::NOT) &&
             (peek(1).type == TK::IN || peek(1).type == TK::BETWEEN ||
              peek(1).type == TK::LIKE || peek(1).type == TK::ILIKE);
-        if (!negated && !check(TK::IN)) {
+        if (!negated && !check(TK::IN) && !check(TK::BETWEEN)) {
             return false;
         }
-        if (negated) {
-            (void)advance();  // Consume NOT
+        if (negated || check(TK::BETWEEN)) {
+            if (negated) (void)advance();  // Consume NOT
             const TK pred = current().type;
             if (pred == TK::BETWEEN) {
                 (void)advance();
+                // BETWEEN [SYMMETRIC | ASYMMETRIC] lower AND upper
+                auto symmetry = BetweenExpr::Symmetry::None;
+                if (is_word(current(), "SYMMETRIC")) {
+                    (void)advance();
+                    symmetry = BetweenExpr::Symmetry::Symmetric;
+                } else if (is_word(current(), "ASYMMETRIC")) {
+                    (void)advance();
+                    symmetry = BetweenExpr::Symmetry::Asymmetric;
+                }
+                // The bounds stop before any further AND or OR, so x BETWEEN 1 AND 10 AND y = 2 has two parts.
                 SQLNode* lower = parse_expression(kBetweenBoundPrecedence);
                 expect(TK::AND);
                 SQLNode* upper = parse_expression(kBetweenBoundPrecedence);
-                left = this->template create_node<BetweenExpr>(left, lower, upper, true);
+                auto* between = this->template create_node<BetweenExpr>(left, lower, upper, negated);
+                between->symmetry = symmetry;
+                left = between;
                 return true;
             }
             if (pred == TK::LIKE || pred == TK::ILIKE) {
@@ -765,6 +885,14 @@ public:
         // DISTINCT?
         if (match(TK::DISTINCT)) {
             stmt->distinct = true;
+            if (check(TK::ON) && peek(1).type == TK::LPAREN) {
+                (void)advance();
+                (void)advance();
+                do {
+                    stmt->distinct_on.push_back(parse_expression());
+                } while (match(TK::COMMA));
+                expect(TK::RPAREN);
+            }
         }
 
         // TOP n (SQL Server, Access)
@@ -836,11 +964,16 @@ public:
             stmt->having = parse_expression();
         }
 
+        // WINDOW w AS (...), ... comes before QUALIFY in most databases and after it in BigQuery
+        parse_window_clause(stmt);
+
         // QUALIFY clause (Snowflake, BigQuery)
         if (match(TK::QUALIFY)) {
             auto condition = parse_expression();
             stmt->qualify = this->template create_node<QualifyClause>(condition);
         }
+
+        parse_window_clause(stmt);
 
         // ORDER BY
         if (match(TK::ORDER)) {
@@ -861,6 +994,67 @@ public:
         }
 
         return stmt;
+    }
+
+    /// WINDOW name AS (...): not a table alias called window
+    [[nodiscard]] bool starts_window_clause() const noexcept {
+        return is_word(current(), "WINDOW") && peek(1).type != TK::LPAREN && peek(2).type == TK::AS;
+    }
+
+    /// A word that can be a column name: a keyword like KEY or VALUE too, but not punctuation
+    [[nodiscard]] bool at_name() const noexcept {
+        if (this->is_eof() || current().text.empty()) return false;
+        const char c = current().text[0];
+        return std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '"' || c == '`' || c == '[';
+    }
+
+    /// A parenthesised list of column names, after the opening parenthesis
+    std::vector<std::string_view> parse_column_names_after_paren() {
+        std::vector<std::string_view> names;
+        do {
+            if (!at_name()) error("Expected a column name");
+            names.push_back(advance().text);
+        } while (match(TK::COMMA));
+        expect(TK::RPAREN);
+        return names;
+    }
+
+    /// VALUES (1, 'a'), (2, 'b') and MySQL's VALUES ROW(1, 'a'), ROW(2, 'b')
+    SQLNode* parse_values_clause() {
+        expect(TK::VALUES);
+        auto* values = this->template create_node<ValuesClause>();
+        do {
+            (void)match(TK::ROW);
+            expect(TK::LPAREN);
+            std::vector<SQLNode*> row;
+            do {
+                row.push_back(parse_expression());
+            } while (match(TK::COMMA));
+            expect(TK::RPAREN);
+            values->rows.push_back(std::move(row));
+        } while (match(TK::COMMA));
+        if (check(TK::ORDER) || check(TK::LIMIT) || check(TK::OFFSET) || check(TK::FETCH) || check(TK::UNION) ||
+            check(TK::INTERSECT) || check(TK::EXCEPT)) {
+            error("Unsupported clause after VALUES");
+        }
+        return values;
+    }
+
+    /// A SELECT, or VALUES
+    SQLNode* parse_query_body() {
+        return check(TK::VALUES) ? parse_values_clause() : parse_select();
+    }
+
+    /// WINDOW name AS (spec), name2 AS (spec)
+    void parse_window_clause(SelectStmt* stmt) {
+        if (!starts_window_clause()) return;
+        (void)advance();
+        do {
+            std::string_view name = advance().text;
+            expect(TK::AS);
+            expect(TK::LPAREN);
+            stmt->windows.push_back({name, parse_window_spec()});
+        } while (match(TK::COMMA));
     }
 
     /// FOR UPDATE and its relatives. Anything else after FOR is left alone.
@@ -1176,9 +1370,7 @@ public:
                     this->error("Expected table name after second '.'");
                 }
                 auto third = this->advance();
-                // Combine all three parts with dots
-                std::string combined = std::string(first_name) + "." + std::string(second_name) + "." + std::string(third.text);
-                return this->template create_node<TableRef>(this->arena().copy_source(combined));
+                return this->template create_node<TableRef>(first_name, second_name, third.text);
             }
 
             return this->template create_node<TableRef>(first_name, second_name);
@@ -1268,10 +1460,24 @@ public:
         // Special handling for COUNT(*), SUM(*), etc.
         if (match(TK::STAR)) {
             args.push_back(this->template create_node<Star>());
-        } else if (!check(TK::RPAREN)) {
+        } else if (!check(TK::RPAREN) && !check(TK::ORDER)) {
             do {
                 args.push_back(parse_expression());
             } while (match(TK::COMMA));
+        }
+
+        // ORDER BY inside the call: string_agg(a, ',' ORDER BY b), and MySQL's GROUP_CONCAT(a ORDER BY b SEPARATOR ',')
+        std::vector<SQLNode*> call_order_by;
+        if (match(TK::ORDER)) {
+            expect(TK::BY);
+            for (auto* item : parse_order_by_list()) {
+                call_order_by.push_back(item);
+            }
+        }
+        SQLNode* separator = nullptr;
+        if (is_word(current(), "SEPARATOR") && peek(1).type == TK::STRING) {
+            (void)advance();
+            separator = parse_primary();
         }
 
         expect(TK::RPAREN);
@@ -1305,24 +1511,54 @@ public:
             if (!within_group.empty()) {
                 error("WITHIN GROUP cannot be combined with OVER");
             }
-            return parse_window_function(func_name, args, filter);
+            if (separator) error("SEPARATOR cannot be combined with OVER");
+            auto* window = parse_window_function(func_name, args, filter);
+            window->distinct = distinct;
+            window->order_by = std::move(call_order_by);
+            return window;
         }
 
         // Regular function call
         auto func = this->template create_node<FunctionCall>(func_name, args);
         func->distinct = distinct;
+        func->order_by = std::move(call_order_by);
+        func->separator = separator;
         func->filter = filter;
         func->within_group = std::move(within_group);
         return func;
     }
 
-    /// Parse window function (OVER clause)
+    /// Parse window function (OVER clause): OVER (spec) or OVER name
     WindowFunction* parse_window_function(std::string_view func_name, std::vector<SQLNode*> args,
                                           SQLNode* filter = nullptr) {
         expect(TK::OVER);
-        expect(TK::LPAREN);
+        WindowSpec* window_spec = nullptr;
+        bool named_only = false;
+        if (match(TK::LPAREN)) {
+            window_spec = parse_window_spec();
+        } else {
+            if (!check(TK::IDENTIFIER)) error("Expected ( or a window name after OVER");
+            window_spec = this->template create_node<WindowSpec>();
+            window_spec->base = advance().text;
+            named_only = true;
+        }
 
+        auto window_func = this->template create_node<WindowFunction>(func_name, window_spec);
+        window_func->args = args;
+        window_func->filter = filter;
+        window_func->named_only = named_only;
+        return window_func;
+    }
+
+    /// The inside of a window specification, after the opening parenthesis and up to and including the
+    /// closing one: [name] [PARTITION BY ...] [ORDER BY ...] [frame]
+    WindowSpec* parse_window_spec() {
         auto window_spec = this->template create_node<WindowSpec>();
+
+        // The name of a window this one extends
+        if (check(TK::IDENTIFIER) && !is_word(current(), "GROUPS")) {
+            window_spec->base = advance().text;
+        }
 
         // PARTITION BY
         if (match(TK::PARTITION)) {
@@ -1348,11 +1584,7 @@ public:
         }
 
         expect(TK::RPAREN);
-
-        auto window_func = this->template create_node<WindowFunction>(func_name, window_spec);
-        window_func->args = args;
-        window_func->filter = filter;
-        return window_func;
+        return window_spec;
     }
 
     /// Parse window frame clause: ROWS/RANGE [BETWEEN] ...
@@ -1444,17 +1676,12 @@ public:
             // Optional column list: (col1, col2, ...)
             std::vector<std::string_view> columns;
             if (match(TK::LPAREN)) {
-                do {
-                    if (check(TK::IDENTIFIER)) {
-                        columns.push_back(advance().text);
-                    }
-                } while (match(TK::COMMA));
-                expect(TK::RPAREN);
+                columns = parse_column_names_after_paren();
             }
 
             expect(TK::AS);
             expect(TK::LPAREN);
-            auto query = static_cast<SelectStmt*>(parse_select());
+            auto query = parse_query_body();
             expect(TK::RPAREN);
 
             auto cte = this->template create_node<CTE>(cte_name, query);
@@ -1630,8 +1857,8 @@ public:
 
         // Subquery: (SELECT ...) AS alias
         if (match(TK::LPAREN)) {
-            if (check(TK::SELECT) || check(TK::WITH)) {
-                auto select = parse_select();
+            if (check(TK::SELECT) || check(TK::WITH) || check(TK::VALUES)) {
+                auto select = parse_query_body();
                 expect(TK::RPAREN);
 
                 // Check for optional alias after subquery
@@ -1642,7 +1869,7 @@ public:
                         error("Expected alias after AS");
                     }
                     alias = advance().text;
-                } else if (check(TK::IDENTIFIER)) {
+                } else if (check(TK::IDENTIFIER) && !starts_window_clause()) {
                     // Alias without AS keyword
                     alias = advance().text;
                 }
@@ -1672,7 +1899,7 @@ public:
                 if (check(TK::IDENTIFIER)) {
                     alias = advance().text;
                 }
-            } else if (check(TK::IDENTIFIER)) {
+            } else if (check(TK::IDENTIFIER) && !starts_window_clause()) {
                 // Alias without AS
                 std::string_view next_word = current().text;
                 // Make sure this isn't a keyword
@@ -1707,7 +1934,7 @@ public:
                 error("Expected alias after AS");
             }
             table->alias = advance().text;
-        } else if (check(TK::IDENTIFIER)) {
+        } else if (check(TK::IDENTIFIER) && !starts_window_clause()) {
             // Check if this identifier is actually an alias (not a keyword like TABLESAMPLE or JOIN)
             std::string_view next_word = current().text;
             if (next_word != "TABLESAMPLE" && next_word != "tablesample" &&
@@ -1784,12 +2011,7 @@ public:
 
         // Optional column list: (col1, col2, ...)
         if (match(TK::LPAREN)) {
-            do {
-                if (check(TK::IDENTIFIER)) {
-                    stmt->columns.push_back(advance().text);  // Store string_view directly
-                }
-            } while (match(TK::COMMA));
-            expect(TK::RPAREN);
+            stmt->columns = parse_column_names_after_paren();
         }
 
         // VALUES or SELECT
@@ -2474,7 +2696,7 @@ public:
             if (match(TK::SEMICOLON)) {
                 continue;
             }
-            statements.push_back(parse_top_level());
+            statements.push_back(parse_statement());
         }
 
         // Check if we have EXCEPTION handlers
@@ -2509,7 +2731,7 @@ public:
                     if (match(TK::SEMICOLON)) {
                         continue;
                     }
-                    handler_stmts.push_back(parse_top_level());
+                    handler_stmts.push_back(parse_statement());
                 }
 
                 exc_block->handlers.push_back({exception_name, handler_stmts});
@@ -2604,7 +2826,7 @@ public:
         if (match(TK::ANALYZE)) {
             stmt->analyze = true;
         }
-        stmt->statement = parse_top_level();
+        stmt->statement = parse_statement();
         return stmt;
     }
 
@@ -3316,8 +3538,9 @@ public:
     // ========================================================================
 
     InsertStmt* parse_upsert() {
-        // UPSERT is similar to INSERT - treat as INSERT for now
+        // UPSERT INTO is CockroachDB's insert-or-update. The generator writes it only where it exists.
         auto stmt = this->template create_node<InsertStmt>();
+        stmt->upsert = true;
         expect(TK::UPSERT);
         expect(TK::INTO);
 
@@ -3326,12 +3549,7 @@ public:
 
         // Optional column list
         if (match(TK::LPAREN)) {
-            do {
-                if (check(TK::IDENTIFIER)) {
-                    stmt->columns.push_back(advance().text);
-                }
-            } while (match(TK::COMMA));
-            expect(TK::RPAREN);
+            stmt->columns = parse_column_names_after_paren();
         }
 
         // VALUES
@@ -3667,7 +3885,7 @@ public:
             if (match(TK::SEMICOLON)) {
                 continue;
             }
-            stmt->then_stmts.push_back(parse_top_level());
+            stmt->then_stmts.push_back(parse_statement());
         }
 
         // ELSIF clauses - use elseif_branches field (supports multiple)
@@ -3682,7 +3900,7 @@ public:
                 if (match(TK::SEMICOLON)) {
                     continue;
                 }
-                elsif_stmts.push_back(parse_top_level());
+                elsif_stmts.push_back(parse_statement());
             }
 
             stmt->elseif_branches.emplace_back(elsif_condition, elsif_stmts);
@@ -3695,7 +3913,7 @@ public:
                 if (match(TK::SEMICOLON)) {
                     continue;
                 }
-                stmt->else_stmts.push_back(parse_top_level());
+                stmt->else_stmts.push_back(parse_statement());
             }
         }
 
@@ -3730,7 +3948,7 @@ public:
             if (match(TK::SEMICOLON)) {
                 continue;
             }
-            stmt->body.push_back(parse_top_level());
+            stmt->body.push_back(parse_statement());
         }
 
         // END WHILE, ENDWHILE, or END LOOP
@@ -3775,7 +3993,7 @@ public:
             if (match(TK::SEMICOLON)) {
                 continue;
             }
-            stmt->body.push_back(parse_top_level());
+            stmt->body.push_back(parse_statement());
         }
 
         // END LOOP or ENDLOOP
@@ -3802,7 +4020,7 @@ public:
             if (match(TK::SEMICOLON)) {
                 continue;
             }
-            stmt->body.push_back(parse_top_level());
+            stmt->body.push_back(parse_statement());
         }
 
         // END LOOP or ENDLOOP
@@ -4217,6 +4435,19 @@ private:
         for (const auto& tok : tokens) {
             // Extract text from source using start/end offsets (libsqlglot's text is pool-allocated)
             std::string_view token_text = tok.view(source);
+
+            // "a""b" and `a``b` are one name with a quote in it. The tokenizer ends the name at the first
+            // closing quote, so the next token starts at once with the same quote: join them.
+            if (!result.empty() && tok.type == libsqlglot::TokenType::IDENTIFIER && token_text.size() >= 2 &&
+                (token_text.front() == '"' || token_text.front() == '`')) {
+                auto& prev = result.back();
+                if (prev.type == libsqlglot::TokenType::IDENTIFIER && prev.end == tok.start && prev.text.size() >= 2 &&
+                    prev.text.front() == token_text.front() && prev.text.back() == token_text.front()) {
+                    prev.end = tok.end;
+                    prev.text = source.substr(prev.start, tok.end - prev.start);
+                    continue;
+                }
+            }
 
             result.push_back(TokenType{
                 tok.type,     // type

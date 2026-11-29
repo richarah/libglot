@@ -249,7 +249,7 @@ TEST_CASE("NOT IN, NOT BETWEEN and NOT LIKE parse and keep what follows") {
 
 TEST_CASE("INTERVAL does not take the rest of the condition") {
     CHECK(gen("SELECT a FROM t WHERE d > NOW() - INTERVAL '1 day' AND x = 1") ==
-          R"(SELECT "a" FROM "t" WHERE "d" > NOW() - INTERVAL('1 day') AND "x" = 1)");
+          R"(SELECT "a" FROM "t" WHERE "d" > NOW() - INTERVAL '1 day' AND "x" = 1)");
 }
 
 TEST_CASE("a CAST type with parentheses keeps the rest of the query") {
