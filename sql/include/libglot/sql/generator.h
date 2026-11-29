@@ -136,6 +136,10 @@ public:
                 visit_alias(static_cast<Alias*>(node));
                 break;
 
+            case SQLNodeKind::COLLATE_EXPR:
+                visit_collate_expr(static_cast<CollateExpr*>(node));
+                break;
+
             case SQLNodeKind::ANY_EXPR:
                 visit_any_expr(static_cast<AnyExpr*>(node));
                 break;
@@ -529,7 +533,16 @@ public:
     // ========================================================================
 
 private:
+    /// While a SQL Server OUTPUT list is written: INSERTED or DELETED, written in front of every column.
+    const char* output_prefix_ = nullptr;
+
     void visit_column(Column* col) {
+        if (output_prefix_) {
+            this->write(output_prefix_);
+            write('.');
+            write_identifier(col->column);
+            return;
+        }
         if (!col->table.empty()) {
             write_identifier(col->table);
             write('.');
@@ -659,6 +672,7 @@ private:
             this->write('(');
             visit(op->right);
             this->write(')');
+            write_like_escape(op);
         } else {
             // Standard binary operator
             const int prec = binary_precedence(op->op);
@@ -682,15 +696,54 @@ private:
             } else {
                 write_operand(op->right, right_min);
             }
+            write_like_escape(op);
         }
+    }
+
+    /// LIKE pattern ESCAPE char
+    void write_like_escape(BinaryOp* op) {
+        if (!op->escape) return;
+        write_escape(op->escape);
+    }
+
+    void write_escape(SQLNode* escape) {
+        if (!supports_like_escape(this->dialect())) unsupported("ESCAPE for LIKE");
+        this->space();
+        this->write("ESCAPE");
+        this->space();
+        write_operand(escape, kPrecAdditive);
     }
 
     void visit_alias(Alias* alias) {
         visit(alias->expr);
+        if (alias->table_alias) {
+            write_table_alias(alias->alias);
+        } else {
+            this->space();
+            this->write("AS");
+            this->space();
+            write_identifier(alias->alias);
+        }
+        write_alias_columns(alias->columns);
+    }
+
+    /// Column names after a table alias: AS x(a, b)
+    void write_alias_columns(const std::vector<std::string_view>& columns) {
+        if (columns.empty()) return;
+        if (!supports_alias_columns(this->dialect())) unsupported("column names after a table alias");
         this->space();
-        this->write("AS");
+        this->write('(');
+        this->write_list(columns, [this](std::string_view col) { write_identifier(col); });
+        this->write(')');
+    }
+
+    void visit_collate_expr(CollateExpr* collate) {
+        if (!supports_collate_expr(this->dialect())) unsupported("COLLATE");
+        write_operand(collate->expr, kPrecAtom);
         this->space();
-        write_identifier(alias->alias);
+        this->write("COLLATE");
+        this->space();
+        write_identifier(collate->collation);
     }
 
     void visit_table_ref(TableRef* tbl) {
@@ -731,12 +784,34 @@ private:
     }
 
     void visit_order_by_item(OrderByItem* item) {
+        if (item->has_nulls) {
+            // Dialects without NULLS FIRST and NULLS LAST sort on a key that tells NULL from not NULL
+            // MySQL, MariaDB and SQL Server already put NULL first when the order is ASC and last when it is DESC
+            const auto ordering = nulls_ordering(this->dialect());
+            const bool same_as_default = item->ascending == item->nulls_first;
+            if (ordering != NullsOrdering::Native && !same_as_default) {
+                if (item->expr->type == SQLNodeKind::LITERAL) unsupported("NULLS FIRST or NULLS LAST on a position");
+                if (ordering == NullsOrdering::IsNullKey) {
+                    write_operand(item->expr, kPrecIs + 1);
+                    this->write(" IS NULL");
+                } else {
+                    this->write("CASE WHEN ");
+                    visit(item->expr);
+                    this->write(item->nulls_first ? " IS NULL THEN 0 ELSE 1 END" : " IS NULL THEN 1 ELSE 0 END");
+                }
+                if (ordering == NullsOrdering::IsNullKey && item->nulls_first) this->write(" DESC");
+                this->write(", ");
+            }
+        }
         visit(item->expr);
         if (!item->ascending) {
             this->space();
             this->write("DESC");
         }
         // ASC is default, no need to emit
+        if (item->has_nulls && nulls_ordering(this->dialect()) == NullsOrdering::Native) {
+            this->write(item->nulls_first ? " NULLS FIRST" : " NULLS LAST");
+        }
     }
 
     void visit_select_stmt(SelectStmt* stmt) {
@@ -814,6 +889,45 @@ private:
         }
 
         write_row_limit(stmt);
+
+        write_lock_clause(stmt);
+    }
+
+    /// FOR UPDATE and its relatives
+    void write_lock_clause(SelectStmt* stmt) {
+        if (stmt->lock_mode.empty()) return;
+        const auto lock = lock_syntax(this->dialect());
+        const bool update = stmt->lock_mode == "UPDATE";
+        const bool share = stmt->lock_mode == "SHARE";
+        if (update ? !lock.update : (share ? !lock.share : !lock.key_variants)) {
+            unsupported("FOR " + std::string(stmt->lock_mode));
+        }
+        if (!stmt->lock_of.empty() && !lock.of) unsupported("FOR " + std::string(stmt->lock_mode) + " OF");
+        if (stmt->lock_wait == "NOWAIT" && !lock.nowait) unsupported("NOWAIT");
+        if (stmt->lock_wait == "SKIP LOCKED" && !lock.skip_locked) unsupported("SKIP LOCKED");
+        this->space();
+        this->write("FOR ");
+        this->write(stmt->lock_mode);
+        if (!stmt->lock_of.empty()) {
+            this->write(" OF ");
+            this->write_list(stmt->lock_of, [this](std::string_view name) { write_qualified_name(name); });
+        }
+        if (!stmt->lock_wait.empty()) {
+            this->space();
+            this->write(stmt->lock_wait);
+        }
+    }
+
+    /// A name that may have dots: a.b
+    void write_qualified_name(std::string_view name) {
+        size_t start = 0;
+        while (true) {
+            const size_t dot = name.find('.', start);
+            write_identifier(name.substr(start, dot == std::string_view::npos ? dot : dot - start));
+            if (dot == std::string_view::npos) break;
+            this->write('.');
+            start = dot + 1;
+        }
     }
 
     // ========================================================================
@@ -1039,6 +1153,11 @@ private:
     // ========================================================================
 
     void visit_star(Star* star) {
+        if (output_prefix_) {
+            this->write(output_prefix_);
+            this->write(".*");
+            return;
+        }
         if (!star->table.empty()) {
             write_identifier(star->table);
             this->write('.');
@@ -1108,6 +1227,23 @@ private:
             visit(arg);
         });
 
+        this->write(')');
+
+        if (!func->within_group.empty()) {
+            if (!supports_within_group(this->dialect())) unsupported("WITHIN GROUP");
+            this->write(" WITHIN GROUP (ORDER BY ");
+            this->write_list(func->within_group, [this](SQLNode* item) { visit(item); });
+            this->write(')');
+        }
+        write_filter(func->filter);
+    }
+
+    /// FILTER (WHERE ...)
+    void write_filter(SQLNode* filter) {
+        if (!filter) return;
+        if (!supports_filter_clause(this->dialect())) unsupported("FILTER (WHERE ...)");
+        this->write(" FILTER (WHERE ");
+        visit(filter);
         this->write(')');
     }
 
@@ -1222,6 +1358,7 @@ private:
         // A subquery in FROM or JOIN keeps its alias, or x.a points at nothing
         if (!subquery->alias.empty()) {
             write_table_alias(subquery->alias);
+            write_alias_columns(subquery->alias_columns);
         }
     }
 
@@ -1234,6 +1371,7 @@ private:
         });
 
         this->write(')');
+        write_filter(wf->filter);
         this->space();
         this->write("OVER");
         this->space();
@@ -1283,16 +1421,42 @@ private:
                     this->write("RANGE");
                     break;
                 case FrameType::GROUPS:
+                    if (!supports_groups_frame(this->dialect())) unsupported("GROUPS window frame");
                     this->write("GROUPS");
                     break;
             }
 
-            // Frame bounds (simplified - just write the spec)
+            // BETWEEN start AND end. A start alone means BETWEEN start AND CURRENT ROW.
             this->space();
-            this->write("BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW");
+            this->write("BETWEEN ");
+            write_frame_bound(spec->frame->start_bound, spec->frame->start_offset);
+            this->write(" AND ");
+            write_frame_bound(spec->frame->end_bound, spec->frame->end_offset);
         }
 
         this->write(')');
+    }
+
+    void write_frame_bound(FrameBound bound, SQLNode* offset) {
+        switch (bound) {
+            case FrameBound::UNBOUNDED_PRECEDING:
+                this->write("UNBOUNDED PRECEDING");
+                break;
+            case FrameBound::UNBOUNDED_FOLLOWING:
+                this->write("UNBOUNDED FOLLOWING");
+                break;
+            case FrameBound::CURRENT_ROW:
+                this->write("CURRENT ROW");
+                break;
+            case FrameBound::PRECEDING:
+                visit(offset);
+                this->write(" PRECEDING");
+                break;
+            case FrameBound::FOLLOWING:
+                visit(offset);
+                this->write(" FOLLOWING");
+                break;
+        }
     }
 
     void visit_cte(CTE* cte) {
@@ -1343,9 +1507,13 @@ private:
             visit(lateral->table_expr);
         } else {
             // Standard JOIN syntax
+            if (join->natural) {
+                if (!supports_natural_join(dialect)) unsupported("NATURAL JOIN");
+                this->write("NATURAL ");
+            }
             switch (join->join_type) {
                 case JoinType::INNER:
-                    this->write("INNER JOIN");
+                    this->write(join->natural ? "JOIN" : "INNER JOIN");
                     break;
                 case JoinType::LEFT:
                     this->write("LEFT JOIN");
@@ -1373,6 +1541,12 @@ private:
                 this->write("ON");
                 this->space();
                 visit(join->condition);
+            }
+            if (!join->using_columns.empty()) {
+                if (!supports_join_using(dialect)) unsupported("JOIN ... USING");
+                this->write(" USING (");
+                this->write_list(join->using_columns, [this](std::string_view col) { write_identifier(col); });
+                this->write(')');
             }
         }
     }
@@ -1436,6 +1610,7 @@ private:
             this->write(')');
         }
 
+        write_output_clause(stmt->returning, "INSERTED");
         this->space();
 
         // VALUES or SELECT
@@ -1452,6 +1627,61 @@ private:
                 this->write(')');
             });
         }
+
+        if (stmt->on_conflict) write_on_conflict(stmt);
+        write_returning(stmt->returning, returning_syntax(this->dialect()).insert, "INSERT");
+    }
+
+    /// ON CONFLICT [(a, b)] DO NOTHING | DO UPDATE SET ...
+    void write_on_conflict(InsertStmt* stmt) {
+        if (!supports_on_conflict(this->dialect())) unsupported("ON CONFLICT");
+        this->write(" ON CONFLICT");
+        if (!stmt->conflict_columns.empty()) {
+            this->write(" (");
+            this->write_list(stmt->conflict_columns, [this](std::string_view col) { write_identifier(col); });
+            this->write(')');
+            if (stmt->conflict_target_where) {
+                this->write(" WHERE ");
+                visit(stmt->conflict_target_where);
+            }
+        } else if (!stmt->conflict_constraint.empty()) {
+            this->write(" ON CONSTRAINT ");
+            write_identifier(stmt->conflict_constraint);
+        }
+        if (stmt->conflict_do_nothing) {
+            this->write(" DO NOTHING");
+            return;
+        }
+        this->write(" DO UPDATE SET ");
+        this->write_list(stmt->conflict_assignments, [this](const auto& assign) {
+            write_identifier(assign.first);
+            this->write(" = ");
+            visit(assign.second);
+        });
+        if (stmt->conflict_where) {
+            this->write(" WHERE ");
+            visit(stmt->conflict_where);
+        }
+    }
+
+    /// SQL Server has no RETURNING. It writes OUTPUT INSERTED.col or OUTPUT DELETED.col before VALUES, FROM or WHERE.
+    bool uses_output_clause() const { return this->dialect() == SQLDialect::SQLServer; }
+
+    void write_output_clause(const std::vector<SQLNode*>& items, const char* pseudo_table) {
+        if (items.empty() || !uses_output_clause()) return;
+        this->write(" OUTPUT ");
+        const char* saved = output_prefix_;
+        output_prefix_ = pseudo_table;
+        this->write_list(items, [this](SQLNode* item) { visit(item); });
+        output_prefix_ = saved;
+    }
+
+    /// RETURNING list
+    void write_returning(const std::vector<SQLNode*>& items, bool supported, const char* statement) {
+        if (items.empty() || uses_output_clause()) return;
+        if (!supported) unsupported(std::string("RETURNING for ") + statement);
+        this->write(" RETURNING ");
+        this->write_list(items, [this](SQLNode* item) { visit(item); });
     }
 
     void visit_update_stmt(UpdateStmt* stmt) {
@@ -1471,6 +1701,8 @@ private:
             visit(assign.second);  // value
         });
 
+        write_output_clause(stmt->returning, "INSERTED");
+
         // FROM clause (PostgreSQL)
         if (stmt->from) {
             this->space();
@@ -1486,12 +1718,15 @@ private:
             this->space();
             visit(stmt->where);
         }
+
+        write_returning(stmt->returning, returning_syntax(this->dialect()).update, "UPDATE");
     }
 
     void visit_delete_stmt(DeleteStmt* stmt) {
         this->write("DELETE FROM");
         this->space();
         visit(stmt->table);
+        write_output_clause(stmt->returning, "DELETED");
 
         // USING clause (PostgreSQL)
         if (stmt->using_clause) {
@@ -1508,6 +1743,8 @@ private:
             this->space();
             visit(stmt->where);
         }
+
+        write_returning(stmt->returning, returning_syntax(this->dialect()).deletes, "DELETE");
     }
 
     void visit_merge_stmt(MergeStmt* stmt) {
@@ -1808,11 +2045,16 @@ private:
     }
 
     void visit_array_literal(ArrayLiteral* arr) {
-        this->write('[');
+        auto style = ArrayLiteralStyle::Brackets;  // [1, 2] is written as it is
+        if (arr->keyword) {
+            style = array_literal_style(this->dialect());
+            if (style == ArrayLiteralStyle::None) unsupported("ARRAY[...] literal");
+        }
+        this->write(style == ArrayLiteralStyle::Keyword ? "ARRAY[" : style == ArrayLiteralStyle::Function ? "array(" : "[");
         this->write_list(arr->elements, [this](SQLNode* elem) {
             visit(elem);
         });
-        this->write(']');
+        this->write(style == ArrayLiteralStyle::Function ? ')' : ']');
     }
 
     void visit_array_index(ArrayIndex* idx) {
@@ -1845,12 +2087,14 @@ private:
         write_operand(regex->expr, kPrecAdditive);
         this->space();
         if (regex->similar_to) {
+            if (!supports_similar_to(this->dialect())) unsupported("SIMILAR TO");
             this->write("SIMILAR TO");
         } else {
             this->write("REGEXP");
         }
         this->space();
         write_operand(regex->pattern, kPrecAdditive);
+        if (regex->escape) write_escape(regex->escape);
     }
 
     // ========================================================================
@@ -1876,17 +2120,20 @@ private:
     }
 
     void visit_tablesample(Tablesample* sample) {
+        if (!supports_tablesample(this->dialect())) unsupported("TABLESAMPLE");
+        if (sample->table) {
+            visit(sample->table);
+            this->space();
+        }
         this->write("TABLESAMPLE");
         this->space();
-        switch (sample->method) {
-            case SampleMethod::BERNOULLI:
-                this->write("BERNOULLI");
-                break;
-            case SampleMethod::SYSTEM:
-                this->write("SYSTEM");
-                break;
+        if (!sample->method_name.empty()) {
+            this->write(sample->method_name);
+            this->space();
+        } else if (!sample->table) {
+            this->write(sample->method == SampleMethod::SYSTEM ? "SYSTEM" : "BERNOULLI");
+            this->space();
         }
-        this->space();
         this->write('(');
         visit(sample->percent);
         this->write(')');

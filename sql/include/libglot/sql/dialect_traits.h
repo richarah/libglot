@@ -286,6 +286,221 @@ struct GroupingSyntax {
     }
 }
 
+/// ============================================================================
+/// Constructs that only some dialects can write
+///
+/// The generator raises an error for a construct the dialect cannot say, so that nothing the query
+/// says is left out. Dialects not listed can write the construct.
+/// ============================================================================
+
+/// PostgreSQL and the databases that read its syntax.
+[[nodiscard]] constexpr bool is_postgres_family(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::PostgreSQL: case SQLDialect::Greenplum: case SQLDialect::CockroachDB:
+        case SQLDialect::YugabyteDB: case SQLDialect::Citus: case SQLDialect::TimescaleDB:
+        case SQLDialect::RisingWave: case SQLDialect::Materialize:
+            return true;
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]] constexpr bool is_mysql_family(SQLDialect d) noexcept {
+    return d == SQLDialect::MySQL || d == SQLDialect::MariaDB || d == SQLDialect::TiDB ||
+           d == SQLDialect::SingleStore;
+}
+
+/// expr COLLATE name
+[[nodiscard]] constexpr bool supports_collate_expr(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::Redshift: case SQLDialect::BigQuery: case SQLDialect::ClickHouse:
+        case SQLDialect::Hive: case SQLDialect::Impala: case SQLDialect::Drill: case SQLDialect::SparkSQL:
+        case SQLDialect::Databricks: case SQLDialect::Presto: case SQLDialect::Trino:
+        case SQLDialect::Athena: case SQLDialect::Teradata:
+            return false;
+        default:
+            return true;
+    }
+}
+
+/// expr SIMILAR TO pattern
+[[nodiscard]] constexpr bool supports_similar_to(SQLDialect d) noexcept {
+    return d == SQLDialect::ANSI || is_postgres_family(d) || d == SQLDialect::Redshift ||
+           d == SQLDialect::DuckDB || d == SQLDialect::Firebird;
+}
+
+/// aggregate(...) FILTER (WHERE ...)
+[[nodiscard]] constexpr bool supports_filter_clause(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::ANSI: case SQLDialect::SQLite: case SQLDialect::DuckDB: case SQLDialect::Presto:
+        case SQLDialect::Trino: case SQLDialect::Athena: case SQLDialect::SparkSQL:
+        case SQLDialect::Databricks: case SQLDialect::H2: case SQLDialect::HSQLDB: case SQLDialect::Firebird:
+            return true;
+        default:
+            return is_postgres_family(d);
+    }
+}
+
+/// aggregate(...) WITHIN GROUP (ORDER BY ...)
+[[nodiscard]] constexpr bool supports_within_group(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::SQLite: case SQLDialect::BigQuery: case SQLDialect::ClickHouse:
+        case SQLDialect::Hive: case SQLDialect::Impala: case SQLDialect::Presto: case SQLDialect::Trino:
+        case SQLDialect::Athena: case SQLDialect::Drill: case SQLDialect::Spanner:
+            return false;
+        default:
+            return !is_mysql_family(d);
+    }
+}
+
+/// Window frames in GROUPS units
+[[nodiscard]] constexpr bool supports_groups_frame(SQLDialect d) noexcept {
+    return d == SQLDialect::ANSI || is_postgres_family(d) || d == SQLDialect::SQLite || d == SQLDialect::DuckDB;
+}
+
+/// Column names after a table alias: FROM (SELECT ...) AS x(a, b), FROM f(...) AS g(x)
+[[nodiscard]] constexpr bool supports_alias_columns(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::SQLite: case SQLDialect::Oracle: case SQLDialect::BigQuery: case SQLDialect::ClickHouse:
+        case SQLDialect::Hive: case SQLDialect::Impala: case SQLDialect::Spanner:
+            return false;
+        default:
+            return !is_mysql_family(d);
+    }
+}
+
+/// JOIN ... USING (a, b)
+[[nodiscard]] constexpr bool supports_join_using(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::SQLServer: case SQLDialect::AzureSynapse: case SQLDialect::DB2:
+        case SQLDialect::Teradata: case SQLDialect::Hive:
+            return false;
+        default:
+            return true;
+    }
+}
+
+/// NATURAL [LEFT | RIGHT | FULL] JOIN
+[[nodiscard]] constexpr bool supports_natural_join(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::SQLServer: case SQLDialect::AzureSynapse: case SQLDialect::DB2:
+        case SQLDialect::Teradata: case SQLDialect::BigQuery: case SQLDialect::ClickHouse:
+        case SQLDialect::Presto: case SQLDialect::Trino: case SQLDialect::Athena: case SQLDialect::Spanner:
+        case SQLDialect::Hive: case SQLDialect::Impala:
+            return false;
+        default:
+            return true;
+    }
+}
+
+/// FROM t TABLESAMPLE BERNOULLI (10)
+[[nodiscard]] constexpr bool supports_tablesample(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::ANSI: case SQLDialect::DuckDB: case SQLDialect::Snowflake: case SQLDialect::Presto:
+        case SQLDialect::Trino: case SQLDialect::Athena: case SQLDialect::DB2:
+            return true;
+        default:
+            return is_postgres_family(d);
+    }
+}
+
+/// LIKE pattern ESCAPE char
+[[nodiscard]] constexpr bool supports_like_escape(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::BigQuery: case SQLDialect::ClickHouse: case SQLDialect::Hive:
+        case SQLDialect::Impala: case SQLDialect::Spanner:
+            return false;
+        default:
+            return true;
+    }
+}
+
+/// Dialects without NULLS FIRST and NULLS LAST write them as an extra ORDER BY key.
+enum class NullsOrdering : uint8_t {
+    Native,         ///< ORDER BY a NULLS FIRST
+    IsNullKey,      ///< ORDER BY a IS NULL DESC, a
+    CaseKey         ///< ORDER BY CASE WHEN a IS NULL THEN 0 ELSE 1 END, a
+};
+
+[[nodiscard]] constexpr NullsOrdering nulls_ordering(SQLDialect d) noexcept {
+    if (is_mysql_family(d)) return NullsOrdering::IsNullKey;
+    if (d == SQLDialect::SQLServer || d == SQLDialect::AzureSynapse) return NullsOrdering::CaseKey;
+    return NullsOrdering::Native;
+}
+
+/// Row locking at the end of a SELECT
+struct LockSyntax {
+    bool update = false;        ///< FOR UPDATE
+    bool share = false;         ///< FOR SHARE
+    bool key_variants = false;  ///< FOR NO KEY UPDATE, FOR KEY SHARE
+    bool of = false;            ///< OF table
+    bool nowait = false;        ///< NOWAIT
+    bool skip_locked = false;   ///< SKIP LOCKED
+};
+
+/// Which locking clauses a dialect has. Dialects not listed have none.
+[[nodiscard]] constexpr LockSyntax lock_syntax(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::MySQL: case SQLDialect::TiDB:
+            return {true, true, false, true, true, true};
+        case SQLDialect::MariaDB: case SQLDialect::Oracle:
+            return {true, false, false, false, true, true};
+        case SQLDialect::DB2: case SQLDialect::H2: case SQLDialect::HSQLDB: case SQLDialect::Firebird:
+        case SQLDialect::Derby:
+            return {true, false, false, false, false, false};
+        default:
+            if (d == SQLDialect::ANSI || is_postgres_family(d)) return {true, true, true, true, true, true};
+            return {};
+    }
+}
+
+/// RETURNING after INSERT, UPDATE and DELETE
+struct ReturningSyntax {
+    bool insert = false;
+    bool update = false;
+    bool deletes = false;
+};
+
+/// Which statements can end in RETURNING. Dialects not listed have none.
+[[nodiscard]] constexpr ReturningSyntax returning_syntax(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::SQLite: case SQLDialect::DuckDB: case SQLDialect::Firebird:
+            return {true, true, true};
+        case SQLDialect::MariaDB:
+            return {true, false, true};
+        default:
+            if (d == SQLDialect::ANSI || is_postgres_family(d)) return {true, true, true};
+            return {};
+    }
+}
+
+/// INSERT ... ON CONFLICT
+[[nodiscard]] constexpr bool supports_on_conflict(SQLDialect d) noexcept {
+    return d == SQLDialect::ANSI || is_postgres_family(d) || d == SQLDialect::SQLite || d == SQLDialect::DuckDB;
+}
+
+/// How a dialect writes ARRAY[1, 2]
+enum class ArrayLiteralStyle : uint8_t {
+    Keyword,    ///< ARRAY[1, 2]
+    Brackets,   ///< [1, 2]
+    Function,   ///< array(1, 2)
+    None        ///< no array literal
+};
+
+[[nodiscard]] constexpr ArrayLiteralStyle array_literal_style(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::ANSI: case SQLDialect::DuckDB: case SQLDialect::BigQuery: case SQLDialect::Presto:
+        case SQLDialect::Trino: case SQLDialect::Athena: case SQLDialect::H2: case SQLDialect::HSQLDB:
+            return ArrayLiteralStyle::Keyword;
+        case SQLDialect::ClickHouse: case SQLDialect::Snowflake:
+            return ArrayLiteralStyle::Brackets;
+        case SQLDialect::SparkSQL: case SQLDialect::Databricks: case SQLDialect::Hive: case SQLDialect::Impala:
+            return ArrayLiteralStyle::Function;
+        default:
+            return is_postgres_family(d) ? ArrayLiteralStyle::Keyword : ArrayLiteralStyle::None;
+    }
+}
+
 // ============================================================================
 /// Verify Concept Satisfaction
 /// ============================================================================

@@ -60,6 +60,7 @@ enum class SQLNodeKind : uint16_t {
     JSON_EXPR,        // JSON operations (->, ->>, #>, #>>)
     REGEX_MATCH,      // REGEXP, RLIKE, SIMILAR TO
     ALIAS,            // expr AS alias
+    COLLATE_EXPR,     // expr COLLATE name
 
     // ========================================================================
     // Window Functions
@@ -243,6 +244,7 @@ struct ArrayIndex;
 struct JsonExpr;
 struct RegexMatch;
 struct Alias;
+struct CollateExpr;
 
 // Window Functions
 struct WindowFunction;
@@ -407,6 +409,7 @@ struct BinaryOp : SQLNode {
     libsqlglot::TokenType op;  // Using libsqlglot for Phase A (shim)
     SQLNode* left;
     SQLNode* right;
+    SQLNode* escape = nullptr;  // LIKE / ILIKE ... ESCAPE char
 
     BinaryOp(libsqlglot::TokenType operation, SQLNode* l, SQLNode* r)
         : SQLNode(SQLNodeKind::BINARY_OP), op(operation), left(l), right(r) {}
@@ -428,6 +431,8 @@ struct FunctionCall : SQLNode {
     std::string_view name;
     std::vector<SQLNode*> args;
     bool distinct;
+    SQLNode* filter = nullptr;                // FILTER (WHERE ...)
+    std::vector<SQLNode*> within_group;       // WITHIN GROUP (ORDER BY ...), OrderByItem nodes
 
     FunctionCall(std::string_view n, std::vector<SQLNode*> a, bool d = false)
         : SQLNode(SQLNodeKind::FUNCTION_CALL), name(n), args(std::move(a)), distinct(d) {}
@@ -514,6 +519,7 @@ struct AllExpr : SQLNode {
 struct SubqueryExpr : SQLNode {
     SQLNode* query;  // SelectStmt
     std::string_view alias;  // Optional alias (for subqueries in FROM clause)
+    std::vector<std::string_view> alias_columns;  // Optional column names: AS x(a, b)
 
     explicit SubqueryExpr(SQLNode* q, std::string_view a = "")
         : SQLNode(SQLNodeKind::SUBQUERY_EXPR), query(q), alias(a) {}
@@ -521,6 +527,7 @@ struct SubqueryExpr : SQLNode {
 
 struct ArrayLiteral : SQLNode {
     std::vector<SQLNode*> elements;
+    bool keyword = false;  // written ARRAY[...] and not [...]
 
     explicit ArrayLiteral(std::vector<SQLNode*> elems = {})
         : SQLNode(SQLNodeKind::ARRAY_LITERAL), elements(std::move(elems)) {}
@@ -549,6 +556,7 @@ struct RegexMatch : SQLNode {
     SQLNode* expr;
     SQLNode* pattern;
     bool similar_to;  // SIMILAR TO vs REGEXP/RLIKE
+    SQLNode* escape = nullptr;  // SIMILAR TO ... ESCAPE char
 
     RegexMatch(SQLNode* e, SQLNode* pat, bool sim = false)
         : SQLNode(SQLNodeKind::REGEX_MATCH), expr(e), pattern(pat), similar_to(sim) {}
@@ -558,8 +566,19 @@ struct Alias : SQLNode {
     SQLNode* expr;
     std::string_view alias;
 
+    std::vector<std::string_view> columns;  // Optional column names: AS g(x)
+    bool table_alias = false;               // alias of a table function in FROM, written like a table alias
+
     Alias(SQLNode* e, std::string_view a)
         : SQLNode(SQLNodeKind::ALIAS), expr(e), alias(a) {}
+};
+
+struct CollateExpr : SQLNode {
+    SQLNode* expr;
+    std::string_view collation;
+
+    CollateExpr(SQLNode* e, std::string_view c)
+        : SQLNode(SQLNodeKind::COLLATE_EXPR), expr(e), collation(c) {}
 };
 
 /// ============================================================================
@@ -575,6 +594,7 @@ struct FrameClause : SQLNode {
     SQLNode* start_offset;  // nullptr for UNBOUNDED/CURRENT
     FrameBound end_bound;
     SQLNode* end_offset;
+    bool between = false;  // written BETWEEN start AND end, and not just the start
 
     FrameClause(FrameType ft, FrameBound sb)
         : SQLNode(SQLNodeKind::FRAME_CLAUSE), frame_type(ft), start_bound(sb),
@@ -594,6 +614,7 @@ struct WindowFunction : SQLNode {
     std::string_view function_name;  // ROW_NUMBER, RANK, LEAD, LAG, etc.
     std::vector<SQLNode*> args;
     WindowSpec* over;
+    SQLNode* filter = nullptr;  // FILTER (WHERE ...)
 
     WindowFunction(std::string_view fn, WindowSpec* w)
         : SQLNode(SQLNodeKind::WINDOW_FUNCTION), function_name(fn), over(w) {}
@@ -627,7 +648,9 @@ struct JoinClause : SQLNode {
     JoinType join_type;
     SQLNode* left_table;
     SQLNode* right_table;
-    SQLNode* condition;  // ON condition or USING columns
+    SQLNode* condition;  // ON condition
+    std::vector<std::string_view> using_columns;  // USING (a, b)
+    bool natural = false;                         // NATURAL [LEFT | RIGHT | FULL] JOIN
 
     JoinClause(JoinType jt, SQLNode* l, SQLNode* r, SQLNode* cond = nullptr)
         : SQLNode(SQLNodeKind::JOIN_CLAUSE), join_type(jt),
@@ -654,6 +677,8 @@ struct Tablesample : SQLNode {
     SampleMethod method;
     SQLNode* percent;
     SQLNode* seed;  // Optional
+    SQLNode* table = nullptr;        // The table that is sampled, with its alias
+    std::string_view method_name;    // Method as written (BERNOULLI, SYSTEM, ...); empty when none is given
 
     Tablesample(SampleMethod m, SQLNode* p)
         : SQLNode(SQLNodeKind::TABLESAMPLE), method(m), percent(p), seed(nullptr) {}
@@ -677,6 +702,9 @@ struct SelectStmt : SQLNode {
     bool distinct;
     bool limit_percent = false;           // TOP n PERCENT, FETCH FIRST n PERCENT ROWS
     bool limit_with_ties = false;         // TOP n WITH TIES, FETCH FIRST n ROWS WITH TIES
+    std::string_view lock_mode;           // FOR UPDATE: "UPDATE", "NO KEY UPDATE", "SHARE", "KEY SHARE"; empty for none
+    std::vector<std::string_view> lock_of;  // FOR UPDATE OF t, u
+    std::string_view lock_wait;           // "NOWAIT" or "SKIP LOCKED"; empty for none
 
     SelectStmt()
         : SQLNode(SQLNodeKind::SELECT_STMT), with(nullptr), from(nullptr), where(nullptr),
@@ -704,6 +732,7 @@ struct OrderByItem : SQLNode {
     SQLNode* expr;
     bool ascending;
     bool nulls_first;  // NULLS FIRST / NULLS LAST
+    bool has_nulls = false;  // NULLS FIRST or NULLS LAST was written
 
     OrderByItem(SQLNode* e, bool asc = true, bool nf = false)
         : SQLNode(SQLNodeKind::ORDER_BY_ITEM), expr(e), ascending(asc), nulls_first(nf) {}
@@ -772,6 +801,14 @@ struct InsertStmt : SQLNode {
     std::vector<std::string_view> columns;          // Optional column list
     std::vector<std::vector<SQLNode*>> values;      // VALUES rows
     SelectStmt* select_query;                       // INSERT ... SELECT
+    bool on_conflict = false;                       // ON CONFLICT clause
+    std::vector<std::string_view> conflict_columns; // ON CONFLICT (a, b)
+    std::string_view conflict_constraint;           // ON CONFLICT ON CONSTRAINT name
+    SQLNode* conflict_target_where = nullptr;       // ON CONFLICT (a) WHERE ...
+    bool conflict_do_nothing = false;               // DO NOTHING, otherwise DO UPDATE
+    std::vector<std::pair<std::string_view, SQLNode*>> conflict_assignments;  // DO UPDATE SET column = value
+    SQLNode* conflict_where = nullptr;              // DO UPDATE SET ... WHERE ...
+    std::vector<SQLNode*> returning;                // RETURNING
 
     InsertStmt()
         : SQLNode(SQLNodeKind::INSERT_STMT), table(nullptr), select_query(nullptr) {}
@@ -782,6 +819,7 @@ struct UpdateStmt : SQLNode {
     std::vector<std::pair<std::string_view, SQLNode*>> assignments;  // SET column = value
     SQLNode* where;
     SQLNode* from;  // FROM clause (for joins)
+    std::vector<SQLNode*> returning;  // RETURNING
 
     UpdateStmt()
         : SQLNode(SQLNodeKind::UPDATE_STMT), table(nullptr), where(nullptr), from(nullptr) {}
@@ -791,6 +829,7 @@ struct DeleteStmt : SQLNode {
     TableRef* table;
     SQLNode* where;
     SQLNode* using_clause;  // USING clause (for joins)
+    std::vector<SQLNode*> returning;  // RETURNING
 
     DeleteStmt()
         : SQLNode(SQLNodeKind::DELETE_STMT), table(nullptr), where(nullptr), using_clause(nullptr) {}
