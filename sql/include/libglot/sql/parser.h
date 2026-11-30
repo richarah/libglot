@@ -277,6 +277,12 @@ public:
             return parse_case_expression();
         }
 
+        // Oracle hierarchical operators: PRIOR a, CONNECT_BY_ROOT a
+        if (check(TK::PRIOR) || check(TK::CONNECT_BY_ROOT)) {
+            const TK op = advance().type;
+            return this->template create_node<UnaryOp>(op, parse_prefix());
+        }
+
         // EXISTS (subquery)
         if (match(TK::EXISTS)) {
             expect(TK::LPAREN);
@@ -594,7 +600,7 @@ public:
             check(TK::UPPER) || check(TK::LOWER) || check(TK::REPLACE) || check(TK::REPLACE_KW) || check(TK::REPLACE_DDB) || check(TK::SPLIT) ||
             check(TK::ROUND) || check(TK::FLOOR) || check(TK::CEIL) || check(TK::ABS) || check(TK::POWER) || check(TK::SQRT) ||
             check(TK::TIMESTAMP) || check(TK::DATE) || check(TK::TIME) || check(TK::DATE_TRUNC) ||
-            check(TK::GENERATE_SERIES) || check(TK::UNNEST)) {
+            check(TK::GENERATE_SERIES) || check(TK::UNNEST) || check(TK::SYS_CONNECT_BY_PATH)) {
             auto first = advance();
             std::string_view name = first.text;
 
@@ -820,32 +826,10 @@ public:
                 continue;
             }
 
-            // JSON operators: expr->key or expr->>key
-            if (match(TK::ARROW)) {
-                auto key = parse_expression();
-                base = this->template create_node<JsonExpr>(base, key, JsonExpr::OpType::ARROW);
-                continue;
-            }
-
-            if (match(TK::LONG_ARROW)) {
-                auto key = parse_expression();
-                base = this->template create_node<JsonExpr>(base, key, JsonExpr::OpType::LONG_ARROW);
-                continue;
-            }
-
-            // Snowflake colon notation: data:field or data:field[0]
+            // Snowflake colon notation: data:field.sub[0]
             // Only in Snowflake dialect to avoid conflicts with other uses of colon
             if (dialect_ == SQLDialect::Snowflake && match(TK::COLON)) {
-                // The next token should be an identifier (field name)
-                if (!check(TK::IDENTIFIER)) {
-                    error("Expected field name after ':' in Snowflake JSON access");
-                }
-                auto field_name = advance().text;
-                auto field_node = this->template create_node<Column>(field_name);
-                // Create the colon access node
-                base = this->template create_node<BinaryOp>(TK::COLON, base, field_node);
-                // Continue loop to handle potential [0] bracket notation
-                // (the continue will loop back and check for [ at the top of the while)
+                base = parse_snowflake_path(base);
                 continue;
             }
 
@@ -855,8 +839,274 @@ public:
         return base;
     }
 
+    // ------------------------------------------------------------------
+    // JSON access
+    // ------------------------------------------------------------------
+
+    /// The text of a string literal without its quotes ('' is one quote); false for anything else
+    [[nodiscard]] static bool string_literal_text(SQLNode* node, std::string& out) {
+        if (!node || node->type != SQLNodeKind::LITERAL) return false;
+        const auto v = static_cast<Literal*>(node)->value;
+        if (v.size() < 2 || v.front() != '\'' || v.back() != '\'') return false;
+        out.clear();
+        for (size_t i = 1; i + 1 < v.size(); ++i) {
+            out += v[i];
+            if (v[i] == '\'' && i + 2 < v.size() && v[i + 1] == '\'') ++i;
+        }
+        return true;
+    }
+
+    [[nodiscard]] static bool int_literal_value(SQLNode* node, long long& out) {
+        if (!node || node->type != SQLNodeKind::LITERAL) return false;
+        const auto v = static_cast<Literal*>(node)->value;
+        if (v.empty() || v.size() > 9) return false;
+        long long n = 0;
+        for (char c : v) {
+            if (c < '0' || c > '9') return false;
+            n = n * 10 + (c - '0');
+        }
+        out = n;
+        return true;
+    }
+
+    [[nodiscard]] static bool json_name_char(char c) noexcept {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    }
+
+    /// $.a."b c"[0]['d'] (or a.b[0] without the $) as steps; false when the path says more than keys and indexes
+    [[nodiscard]] static bool parse_json_path(std::string_view text, bool with_dollar, std::vector<JsonStep>& out) {
+        size_t i = 0;
+        out.clear();
+        if (with_dollar) {
+            if (text.empty() || text[0] != '$') return false;
+            i = 1;
+        }
+        bool first = !with_dollar;
+        while (i < text.size()) {
+            JsonStep step;
+            const char c = text[i];
+            if (c == '.' || (first && c != '[')) {
+                if (c == '.') ++i;
+                first = false;
+                if (i >= text.size()) return false;
+                if (text[i] == '"') {
+                    const size_t end = text.find('"', i + 1);
+                    if (end == std::string_view::npos || end == i + 1) return false;
+                    step.key = std::string(text.substr(i + 1, end - i - 1));
+                    if (step.key.find('\\') != std::string::npos) return false;
+                    i = end + 1;
+                } else {
+                    const size_t start = i;
+                    while (i < text.size() && json_name_char(text[i])) ++i;
+                    if (i == start) return false;
+                    step.key = std::string(text.substr(start, i - start));
+                }
+                out.push_back(std::move(step));
+            } else if (c == '[') {
+                first = false;
+                ++i;
+                if (i >= text.size()) return false;
+                if (text[i] == '\'' || text[i] == '"') {
+                    const char q = text[i];
+                    const size_t end = text.find(q, i + 1);
+                    if (end == std::string_view::npos || end == i + 1 || end + 1 >= text.size() || text[end + 1] != ']') return false;
+                    step.key = std::string(text.substr(i + 1, end - i - 1));
+                    if (step.key.find('\\') != std::string::npos) return false;
+                    i = end + 2;
+                } else {
+                    const size_t start = i;
+                    long long n = 0;
+                    while (i < text.size() && text[i] >= '0' && text[i] <= '9' && i - start < 9) n = n * 10 + (text[i++] - '0');
+                    if (i == start || i >= text.size() || text[i] != ']') return false;
+                    ++i;
+                    step.kind = JsonStep::Kind::Index;
+                    step.index = n;
+                }
+                out.push_back(std::move(step));
+            } else {
+                return false;
+            }
+        }
+        return !out.empty();
+    }
+
+    /// '{a,"b c",0}' as steps; false for anything that is not that
+    [[nodiscard]] static bool parse_pg_path_array(const std::string& text, std::vector<JsonStep>& out) {
+        out.clear();
+        if (text.size() < 3 || text.front() != '{' || text.back() != '}') return false;
+        size_t i = 1;
+        const size_t end = text.size() - 1;
+        while (i < end) {
+            while (i < end && text[i] == ' ') ++i;
+            JsonStep step;
+            if (text[i] == '"') {
+                const size_t close = text.find('"', i + 1);
+                if (close == std::string::npos || close >= end || close == i + 1) return false;
+                step.key = text.substr(i + 1, close - i - 1);
+                if (step.key.find('\\') != std::string::npos) return false;
+                i = close + 1;
+                while (i < end && text[i] == ' ') ++i;
+                out.push_back(std::move(step));
+            } else {
+                const size_t start = i;
+                while (i < end && text[i] != ',') ++i;
+                size_t stop = i;
+                while (stop > start && text[stop - 1] == ' ') --stop;
+                if (stop == start) return false;
+                const std::string word = text.substr(start, stop - start);
+                if (word.find_first_of("{}\"\\") != std::string::npos) return false;
+                bool digits = word.size() <= 9;
+                for (char c : word) digits = digits && c >= '0' && c <= '9';
+                if (digits) {
+                    step.kind = JsonStep::Kind::Index;
+                    step.index = std::stoll(word);
+                } else {
+                    step.key = word;
+                }
+                out.push_back(std::move(step));
+            }
+            if (i < end) {
+                if (text[i] != ',') return false;
+                ++i;
+                if (i >= end) return false;
+            }
+        }
+        return !out.empty();
+    }
+
+    /// left -> right, ->>, #> and #>>
+    [[nodiscard]] SQLNode* make_json_access(TK op, SQLNode* left, SQLNode* right) {
+        using Form = JsonExpr::Form;
+        const bool text = op == TK::LONG_ARROW || op == TK::HASH_LONG_ARROW;
+        const bool hash = op == TK::HASH_ARROW || op == TK::HASH_LONG_ARROW;
+        const bool path_dialect = json_arrow_takes_path(dialect_);
+        const auto result = text ? JsonExpr::Result::Text : JsonExpr::Result::Json;
+
+        // a -> 'x' -> 'y' is one path, when the first part is not text
+        JsonExpr* chain = nullptr;
+        if (left->type == SQLNodeKind::JSON_EXPR) {
+            auto* l = static_cast<JsonExpr*>(left);
+            if (l->result == JsonExpr::Result::Json && !l->verbatim() &&
+                (l->form == Form::PgArrow || l->form == Form::PathArrow || l->form == Form::PgHashArrow)) chain = l;
+        }
+        std::vector<JsonStep> steps;
+        Form form = hash ? Form::PgHashArrow : (path_dialect ? Form::PathArrow : Form::PgArrow);
+        std::string key;
+        long long index = 0;
+        bool ok = false;
+        if (hash) {
+            ok = string_literal_text(right, key) && parse_pg_path_array(key, steps);
+        } else if (string_literal_text(right, key)) {
+            if (path_dialect && !key.empty() && key[0] == '$') {
+                ok = parse_json_path(key, true, steps);
+            } else {
+                JsonStep step;
+                step.key = key;
+                steps.push_back(std::move(step));
+                ok = true;
+            }
+        } else if (int_literal_value(right, index)) {
+            JsonStep step;
+            step.kind = JsonStep::Kind::Index;
+            step.index = index;
+            steps.push_back(std::move(step));
+            ok = true;
+        } else if (!hash && right->type != SQLNodeKind::LITERAL) {
+            JsonStep step;
+            step.kind = JsonStep::Kind::Dynamic;
+            step.expr = right;
+            steps.push_back(std::move(step));
+            ok = true;
+        }
+        if (!ok) {
+            auto* node = this->template create_node<JsonExpr>(left, form, result, dialect_);
+            node->verbatim_rhs = right;
+            node->verbatim_op = op;
+            return node;
+        }
+        auto* node = this->template create_node<JsonExpr>(chain ? chain->json_expr : left, form, result, dialect_);
+        if (chain) node->steps = chain->steps;
+        for (auto& st : steps) node->steps.push_back(std::move(st));
+        return node;
+    }
+
+    /// data:a.b[0] (Snowflake), after the colon
+    [[nodiscard]] SQLNode* parse_snowflake_path(SQLNode* base) {
+        auto* node = this->template create_node<JsonExpr>(base, JsonExpr::Form::SnowColon, JsonExpr::Result::Json, dialect_);
+        auto name = [&]() {
+            if (!at_name()) error("Expected field name after ':' in Snowflake JSON access");
+            std::string_view t = advance().text;
+            JsonStep step;
+            step.key = (t.size() >= 2 && t.front() == '"' && t.back() == '"') ? std::string(t.substr(1, t.size() - 2)) : std::string(t);
+            node->steps.push_back(std::move(step));
+        };
+        name();
+        while (true) {
+            if (check(TK::DOT) && !check_double_dot()) {
+                (void)advance();
+                name();
+            } else if (check(TK::COLON) && peek(1).type != TK::COLON) {
+                (void)advance();
+                name();
+            } else if (check(TK::LBRACKET)) {
+                (void)advance();
+                SQLNode* idx = parse_expression();
+                expect(TK::RBRACKET);
+                JsonStep step;
+                std::string key;
+                long long n = 0;
+                if (int_literal_value(idx, n)) { step.kind = JsonStep::Kind::Index; step.index = n; }
+                else if (string_literal_text(idx, key)) step.key = key;
+                else { step.kind = JsonStep::Kind::Dynamic; step.expr = idx; }
+                node->steps.push_back(std::move(step));
+            } else {
+                break;
+            }
+        }
+        return node;
+    }
+
+    /// JSON_EXTRACT(a, '$.k'), JSON_VALUE, JSON_QUERY, JSON_UNQUOTE, JSON_EXTRACT_SCALAR and GET_PATH are JSON access
+    [[nodiscard]] SQLNode* convert_json_function(FunctionCall* call) {
+        using Form = JsonExpr::Form;
+        using Result = JsonExpr::Result;
+        if (call->distinct || call->filter || !call->within_group.empty() || !call->order_by.empty() || call->separator) return call;
+        std::string name(call->name);
+        for (auto& c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (name == "JSON_UNQUOTE" && call->args.size() == 1 && call->args[0]->type == SQLNodeKind::JSON_EXPR) {
+            auto* inner = static_cast<JsonExpr*>(call->args[0]);
+            if (inner->result == Result::Json && !inner->verbatim() &&
+                (inner->form == Form::FnExtract || inner->form == Form::PathArrow)) {
+                auto* node = this->template create_node<JsonExpr>(inner->json_expr, Form::FnUnquote, Result::Text, dialect_);
+                node->steps = inner->steps;
+                return node;
+            }
+            return call;
+        }
+        Form form;
+        Result result;
+        bool dollar = true;
+        if (name == "JSON_EXTRACT") { form = Form::FnExtract; result = dialect_ == SQLDialect::SQLite ? Result::Text : Result::Json; }
+        else if (name == "JSON_VALUE") { form = Form::FnValue; result = Result::TextScalar; }
+        else if (name == "JSON_EXTRACT_SCALAR") { form = Form::FnExtractScalar; result = Result::TextScalar; }
+        else if (name == "JSON_QUERY") { form = Form::FnQuery; result = dialect_ == SQLDialect::BigQuery ? Result::Json : Result::JsonComposite; }
+        else if (name == "GET_PATH") { form = Form::SnowGetPath; result = Result::Json; dollar = false; }
+        else return call;
+        std::string path;
+        if (call->args.size() != 2 || !string_literal_text(call->args[1], path)) return call;
+        auto* node = this->template create_node<JsonExpr>(call->args[0], form, result, dialect_);
+        if (!parse_json_path(path, dollar, node->steps)) {
+            node->steps.clear();
+            node->verbatim_call = call;
+        }
+        return node;
+    }
+
     /// Create binary operator node (required for precedence climbing)
     [[nodiscard]] SQLNode* make_binary_operator(TK op, SQLNode* left, SQLNode* right) {
+        if (op == TK::ARROW || op == TK::LONG_ARROW || op == TK::HASH_ARROW || op == TK::HASH_LONG_ARROW) {
+            return make_json_access(op, left, right);
+        }
         if (op == TK::BETWEEN) {
             // right is the lower bound. The upper bound follows AND and stops before
             // any further AND or OR, so x BETWEEN 1 AND 10 AND y = 2 has two parts.
@@ -1019,6 +1269,22 @@ public:
             stmt->where = parse_expression();
         }
 
+        // Oracle hierarchical query: START WITH cond, CONNECT BY [NOCYCLE] cond, in either order
+        while (true) {
+            if (is_word(current(), "START") && peek(1).type == TK::WITH) {
+                (void)advance();
+                (void)advance();
+                stmt->start_with = parse_expression();
+            } else if (check(TK::CONNECT) && peek(1).type == TK::BY) {
+                (void)advance();
+                (void)advance();
+                stmt->connect_nocycle = match(TK::NOCYCLE);
+                stmt->connect_by = parse_expression();
+            } else {
+                break;
+            }
+        }
+
         // GROUP BY: plain expressions, ROLLUP (...), CUBE (...), GROUPING SETS (...), and MySQL's
         // trailing WITH ROLLUP, which is read as ROLLUP over the whole list.
         if (match(TK::GROUP)) {
@@ -1067,6 +1333,10 @@ public:
 
         // ORDER BY
         if (match(TK::ORDER)) {
+            if (is_word(current(), "SIBLINGS") && peek(1).type == TK::BY) {
+                (void)advance();
+                stmt->order_siblings = true;
+            }
             expect(TK::BY);
             stmt->order_by = parse_order_by_list();
         }
@@ -1089,6 +1359,16 @@ public:
     /// WINDOW name AS (...): not a table alias called window
     [[nodiscard]] bool starts_window_clause() const noexcept {
         return is_word(current(), "WINDOW") && peek(1).type != TK::LPAREN && peek(2).type == TK::AS;
+    }
+
+    /// START WITH after the table of a hierarchical query: not a table alias
+    [[nodiscard]] bool starts_start_with() const noexcept {
+        return is_word(current(), "START") && peek(1).type == TK::WITH;
+    }
+
+    /// MATCH_CONDITION (...) after the right table of a Snowflake ASOF JOIN: not a table alias
+    [[nodiscard]] bool starts_match_condition() const noexcept {
+        return is_word(current(), "MATCH_CONDITION") && peek(1).type == TK::LPAREN;
     }
 
     /// A word that can be a column name: a keyword like KEY or VALUE too, but not punctuation
@@ -1615,7 +1895,7 @@ public:
         func->separator = separator;
         func->filter = filter;
         func->within_group = std::move(within_group);
-        return func;
+        return convert_json_function(func);
     }
 
     /// Parse window function (OVER clause): OVER (spec) or OVER name
@@ -1790,7 +2070,7 @@ public:
         // Handle comma-separated tables (old-style implicit CROSS JOIN) and explicit JOINs
         while (check(TK::COMMA) || check(TK::JOIN) || check(TK::INNER) || check(TK::LEFT) ||
                check(TK::RIGHT) || check(TK::FULL) || check(TK::CROSS) || check(TK::OUTER) ||
-               check(TK::NATURAL)) {
+               check(TK::NATURAL) || check(TK::ASOF)) {
 
             // Comma-separated tables are implicit CROSS JOINs
             if (match(TK::COMMA)) {
@@ -1803,6 +2083,7 @@ public:
             JoinType join_type = JoinType::INNER;
             bool saw_apply = false;
             const bool natural = match(TK::NATURAL);
+            const bool asof = match(TK::ASOF);
 
             if (match(TK::INNER)) {
                 expect(TK::JOIN);
@@ -1843,6 +2124,9 @@ public:
             if (natural && (join_type == JoinType::CROSS || saw_apply)) {
                 error("NATURAL cannot be combined with CROSS JOIN or APPLY");
             }
+            if (asof && (natural || saw_apply || join_type == JoinType::CROSS)) {
+                error("ASOF JOIN cannot be combined with NATURAL, CROSS or APPLY");
+            }
 
             auto right_table = parse_table_or_subquery();
 
@@ -1854,7 +2138,14 @@ public:
             }
 
             SQLNode* condition = nullptr;
+            SQLNode* match_condition = nullptr;
             std::vector<std::string_view> using_columns;
+            if (asof && is_word(current(), "MATCH_CONDITION") && peek(1).type == TK::LPAREN) {
+                (void)advance();
+                (void)advance();
+                match_condition = parse_expression();
+                expect(TK::RPAREN);
+            }
             if (match(TK::ON)) {
                 if (natural) error("NATURAL JOIN cannot have an ON condition");
                 condition = parse_expression();
@@ -1866,6 +2157,8 @@ public:
             auto* join = this->template create_node<JoinClause>(join_type, table, right_table, condition);
             join->using_columns = std::move(using_columns);
             join->natural = natural;
+            join->asof = asof;
+            join->match_condition = match_condition;
             table = join;
         }
 
@@ -1888,6 +2181,102 @@ public:
 
     /// Parse table reference or subquery in FROM clause
     SQLNode* parse_table_or_subquery() {
+        SQLNode* table = parse_table_primary();
+        while (check(TK::PIVOT) || check(TK::UNPIVOT)) {
+            table = check(TK::PIVOT) ? parse_pivot(table) : parse_unpivot(table);
+        }
+        return table;
+    }
+
+    /// An optional [AS] name after PIVOT (...), with an optional column list
+    void parse_pivot_alias(std::string_view& alias, std::vector<std::string_view>& columns) {
+        if (match(TK::AS)) {
+            if (this->is_eof() || check(TK::LPAREN) || check(TK::RPAREN) || check(TK::COMMA) || check(TK::SEMICOLON)) {
+                error("Expected alias after AS");
+            }
+            alias = advance().text;
+        } else if (check(TK::IDENTIFIER) && !starts_window_clause() && !starts_start_with()) {
+            alias = advance().text;
+        }
+        if (!alias.empty() && check(TK::LPAREN)) columns = parse_identifier_list();
+    }
+
+    /// [AS] name after an expression in a PIVOT list
+    std::string_view parse_pivot_item_alias() {
+        if (match(TK::AS)) return advance().text;
+        if (check(TK::IDENTIFIER) && !is_word(current(), "FOR")) return advance().text;
+        return {};
+    }
+
+    /// A name inside PIVOT or UNPIVOT: a plain or quoted word, or SQL Server's [name] (one word only)
+    std::string_view parse_pivot_name() {
+        if (match(TK::LBRACKET)) {
+            if (this->is_eof() || peek(1).type != TK::RBRACKET) error("Expected a single name inside [ ]");
+            std::string name = "[" + std::string(advance().text) + "]";
+            (void)advance();
+            return this->arena().copy_source(name);
+        }
+        return advance().text;
+    }
+
+    SQLNode* parse_pivot(SQLNode* table) {
+        (void)advance();  // PIVOT
+        auto* pivot = this->template create_node<PivotClause>();
+        pivot->table_expr = table;
+        expect(TK::LPAREN);
+        do {
+            PivotItem agg;
+            agg.expr = parse_expression();
+            agg.alias = parse_pivot_item_alias();
+            pivot->aggregates.push_back(agg);
+        } while (match(TK::COMMA));
+        expect(TK::FOR);
+        pivot->pivot_column = parse_primary();
+        expect(TK::IN);
+        expect(TK::LPAREN);
+        do {
+            PivotItem val;
+            if (check(TK::LBRACKET)) {
+                val.expr = this->template create_node<Column>(parse_pivot_name());
+            } else {
+                val.expr = parse_expression();
+            }
+            val.alias = parse_pivot_item_alias();
+            pivot->pivot_values.push_back(val);
+        } while (match(TK::COMMA));
+        expect(TK::RPAREN);
+        expect(TK::RPAREN);
+        parse_pivot_alias(pivot->alias, pivot->alias_columns);
+        return pivot;
+    }
+
+    SQLNode* parse_unpivot(SQLNode* table) {
+        (void)advance();  // UNPIVOT
+        auto* unpivot = this->template create_node<UnpivotClause>();
+        unpivot->table_expr = table;
+        if (is_word(current(), "INCLUDE") || is_word(current(), "EXCLUDE")) {
+            unpivot->nulls = is_word(current(), "INCLUDE") ? 1 : 2;
+            (void)advance();
+            if (!is_word(current(), "NULLS")) error("Expected NULLS after INCLUDE or EXCLUDE");
+            (void)advance();
+        }
+        expect(TK::LPAREN);
+        unpivot->value_column = parse_pivot_name();
+        expect(TK::FOR);
+        unpivot->name_column = parse_pivot_name();
+        expect(TK::IN);
+        expect(TK::LPAREN);
+        do {
+            unpivot->unpivot_columns.push_back(parse_pivot_name());
+            unpivot->unpivot_aliases.push_back(parse_pivot_item_alias());
+        } while (match(TK::COMMA));
+        expect(TK::RPAREN);
+        expect(TK::RPAREN);
+        parse_pivot_alias(unpivot->alias, unpivot->alias_columns);
+        return unpivot;
+    }
+
+    SQLNode* parse_table_primary() {
         // LATERAL join (PostgreSQL, Oracle 12c+)
         if (match(TK::LATERAL)) {
             SQLNode* lateral_expr = nullptr;
@@ -1961,7 +2350,7 @@ public:
                         error("Expected alias after AS");
                     }
                     alias = advance().text;
-                } else if (check(TK::IDENTIFIER) && !starts_window_clause()) {
+                } else if (check(TK::IDENTIFIER) && !starts_window_clause() && !starts_start_with()) {
                     // Alias without AS keyword
                     alias = advance().text;
                 }
@@ -1991,7 +2380,7 @@ public:
                 if (check(TK::IDENTIFIER)) {
                     alias = advance().text;
                 }
-            } else if (check(TK::IDENTIFIER) && !starts_window_clause()) {
+            } else if (check(TK::IDENTIFIER) && !starts_window_clause() && !starts_start_with()) {
                 // Alias without AS
                 std::string_view next_word = current().text;
                 // Make sure this isn't a keyword
@@ -2026,7 +2415,7 @@ public:
                 error("Expected alias after AS");
             }
             table->alias = advance().text;
-        } else if (check(TK::IDENTIFIER) && !starts_window_clause()) {
+        } else if (check(TK::IDENTIFIER) && !starts_window_clause() && !starts_match_condition() && !starts_start_with()) {
             // Check if this identifier is actually an alias (not a keyword like TABLESAMPLE or JOIN)
             std::string_view next_word = current().text;
             if (next_word != "TABLESAMPLE" && next_word != "tablesample" &&

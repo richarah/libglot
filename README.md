@@ -6,9 +6,9 @@ Generic parser and transpiler framework using CRTP, with SQL parser implementati
 
 Parses SQL across 45 dialects (PostgreSQL, MySQL, SQL Server, BigQuery, Snowflake, Oracle, DuckDB, SQLite, Redshift, Athena, Presto, Trino, ClickHouse, Databricks, Hive, Spark, and 29 others) into a common AST. Generates SQL back out in any supported dialect. Built on a generic parser framework that can be extended to other languages.
 
-SQL parser supports SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, MERGE, and procedural SQL (IF/WHILE/FOR/procedures/functions/cursors/exceptions). 100 AST node types. JSON operators for PostgreSQL and Snowflake. Dialect-specific transformations (LIMIT→TOP for SQL Server, ILIKE→LOWER+LIKE for MySQL).
+SQL parser supports SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, MERGE, and procedural SQL (IF/WHILE/FOR/procedures/functions/cursors/exceptions). 100 AST node types. JSON paths and operators (PostgreSQL ->, ->>, #>, #>>; MySQL and SQLite ->, JSON_EXTRACT; SQL Server and Oracle JSON_VALUE and JSON_QUERY; BigQuery; Snowflake colon paths) are read as keys and indexes and written in the target database's form, or raise a GenerateError. Oracle CONNECT BY is kept for Oracle and rewritten as a recursive query where that means the same; PIVOT, UNPIVOT and ASOF JOIN are written for the databases that have them. A statement is written with every part it says, or a GenerateError is raised. Dialect-specific transformations (LIMIT→TOP for SQL Server, ILIKE→LOWER+LIKE for MySQL).
 
-57 SQL test suites covering core SQL, procedural SQL, dialect transpilation, JSON operations, GRANT/REVOKE, CTEs, window functions, and joins.
+64 SQL test suites covering core SQL, procedural SQL, dialect transpilation, JSON operations and paths, GROUPING SETS, ROLLUP, CUBE, CONNECT BY, OUTPUT, PIVOT, ASOF JOIN, GRANT/REVOKE, CTEs, window functions, and joins.
 
 ## Building
 

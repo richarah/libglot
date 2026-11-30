@@ -64,12 +64,9 @@ TEST_CASE("a second statement or an unknown clause is never cut off silently") {
         "SELECT * FROM t EMIT CHANGES",
         "SELECT * FROM t DISTRIBUTE BY col",
         "SELECT * FROM t1 CACHE TABLE t1",
-        "SELECT * FROM t1 ASOF JOIN t2 ON t1.timestamp >= t2.timestamp",
         "SELECT * FORM users",
         "GRANT SELECT ON users TO alice'; DROP TABLE users; --",
         "SELECT 1; END",
-        "SELECT * FROM employees START WITH job_id = 'CEO' CONNECT BY PRIOR employee_id = manager_id",
-        "SELECT * FROM sales PIVOT (SUM(amount) FOR quarter IN ('Q1', 'Q2'))",
         "OPTIMIZE t ZORDER BY (c)",
         "CACHE TABLE t",
         "ALTER TABLE t ADD COLUMN c INT NOT NULL DEFAULT 0",
@@ -97,7 +94,7 @@ TEST_CASE("the error names the text that was not read, and parsing alone does no
         CHECK(contains(e.what(), "CHANGES"));
     }
     libglot::Arena arena;
-    SQLParser parser(arena, "SELECT * FROM t1 ASOF JOIN t2 ON t1.a >= t2.a");
+    SQLParser parser(arena, "SELECT * FROM t1 EMIT CHANGES");
     SQLNode* node = nullptr;
     REQUIRE_NOTHROW(node = parser.parse_top_level());
     REQUIRE(node != nullptr);

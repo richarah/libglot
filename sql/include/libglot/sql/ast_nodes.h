@@ -4,6 +4,8 @@
 #include "../../../../core/include/libglot/util/arena.h"
 #include "../../../../libsqlglot/include/libsqlglot/tokens.h"  // For TokenType (Phase A shim)
 #include "tokens.h"
+#include "dialect_traits.h"
+#include <string>
 #include <vector>
 #include <string_view>
 #include <utility>
@@ -194,8 +196,6 @@ enum class SQLNodeKind : uint16_t {
     GROUPING_SETS,           // GROUPING SETS
     ROLLUP_CLAUSE,           // ROLLUP
     CUBE_CLAUSE,             // CUBE
-    CONNECT_BY_CLAUSE,       // Oracle CONNECT BY (hierarchical queries)
-    START_WITH_CLAUSE,       // Oracle START WITH
 
     // ========================================================================
     // BigQuery ML
@@ -556,15 +556,54 @@ struct ArrayIndex : SQLNode {
         : SQLNode(SQLNodeKind::ARRAY_INDEX), array(arr), index(idx) {}
 };
 
+/// One step of a JSON path: a key, an array index, or an expression that is only known when the query runs
+struct JsonStep {
+    enum class Kind : uint8_t { Key, Index, Dynamic };
+    Kind kind = Kind::Key;
+    std::string key;           // Key: the name, without quotes
+    long long index = 0;       // Index
+    SQLNode* expr = nullptr;   // Dynamic: written as it is, so only a database that has the operator can say it
+};
+
+/// Reading a value out of JSON: PostgreSQL a -> 'k' -> 0 ->> 'z' and a #>> '{k,0}', MySQL a->'$.k[0]' and
+/// JSON_EXTRACT, SQLite json_extract and ->, SQL Server and Oracle JSON_VALUE and JSON_QUERY, BigQuery,
+/// Snowflake a:k[0] and GET_PATH. The path is a list of steps, so each database writes its own form.
 struct JsonExpr : SQLNode {
-    enum class OpType { ARROW, LONG_ARROW, HASH_ARROW, HASH_LONG_ARROW };
+    /// What comes out
+    enum class Result : uint8_t {
+        Json,           // the JSON value (strings keep their quotes): ->, #>, MySQL JSON_EXTRACT, BigQuery JSON_QUERY, Snowflake a:k
+        Text,           // a string for a string, the JSON text for an object or array: ->>, #>>, MySQL ->>, SQLite json_extract
+        TextScalar,     // a string for a string or number, NULL for an object or array: JSON_VALUE
+        JsonComposite,  // an object or array, NULL for a string or number: SQL Server and Oracle JSON_QUERY
+    };
+    /// How it was written
+    enum class Form : uint8_t {
+        PgArrow,         // a -> 'k' -> 0
+        PgHashArrow,     // a #> '{k,0}'
+        PathArrow,       // a -> '$.k[0]'
+        FnExtract,       // JSON_EXTRACT(a, '$.k[0]')
+        FnUnquote,       // JSON_UNQUOTE(JSON_EXTRACT(a, '$.k[0]'))
+        FnValue,         // JSON_VALUE(a, '$.k')
+        FnExtractScalar, // JSON_EXTRACT_SCALAR(a, '$.k') (BigQuery)
+        FnQuery,         // JSON_QUERY(a, '$.k')
+        SnowColon,       // a:k[0]
+        SnowGetPath,     // GET_PATH(a, 'k[0]')
+    };
 
-    SQLNode* json_expr;
-    SQLNode* key;
-    OpType op_type;
+    SQLNode* json_expr;              // what the path is applied to
+    std::vector<JsonStep> steps;
+    Result result = Result::Json;
+    Form form = Form::PgArrow;
+    SQLDialect origin = SQLDialect::PostgreSQL;  // the dialect the text was read as
+    // A path this node cannot split into steps (wildcard, filter, slice, ...) is kept as it was written:
+    SQLNode* verbatim_rhs = nullptr;     // operator form: the right operand
+    libsqlglot::TokenType verbatim_op{};  // operator form: ->, ->>, #> or #>>
+    FunctionCall* verbatim_call = nullptr;  // function form: the whole call
 
-    JsonExpr(SQLNode* expr, SQLNode* k, OpType op)
-        : SQLNode(SQLNodeKind::JSON_EXPR), json_expr(expr), key(k), op_type(op) {}
+    JsonExpr(SQLNode* expr, Form f, Result r, SQLDialect o)
+        : SQLNode(SQLNodeKind::JSON_EXPR), json_expr(expr), result(r), form(f), origin(o) {}
+
+    [[nodiscard]] bool verbatim() const noexcept { return verbatim_rhs != nullptr || verbatim_call != nullptr; }
 };
 
 struct RegexMatch : SQLNode {
@@ -678,6 +717,8 @@ struct JoinClause : SQLNode {
     SQLNode* condition;  // ON condition
     std::vector<std::string_view> using_columns;  // USING (a, b)
     bool natural = false;                         // NATURAL [LEFT | RIGHT | FULL] JOIN
+    bool asof = false;                            // ASOF [LEFT] JOIN
+    SQLNode* match_condition = nullptr;           // Snowflake ASOF JOIN ... MATCH_CONDITION (a >= b)
 
     JoinClause(JoinType jt, SQLNode* l, SQLNode* r, SQLNode* cond = nullptr)
         : SQLNode(SQLNodeKind::JOIN_CLAUSE), join_type(jt),
@@ -750,6 +791,10 @@ struct SelectStmt : SQLNode {
     std::string_view lock_wait;           // "NOWAIT" or "SKIP LOCKED"; empty for none
     TableRef* into_table = nullptr;       // SELECT ... INTO new_table
     std::vector<std::string_view> into_variables;  // SELECT ... INTO @a, @b
+    SQLNode* start_with = nullptr;        // Oracle START WITH cond
+    SQLNode* connect_by = nullptr;        // Oracle CONNECT BY [NOCYCLE] cond (PRIOR is a UnaryOp)
+    bool connect_nocycle = false;
+    bool order_siblings = false;          // ORDER SIBLINGS BY
 
     SelectStmt()
         : SQLNode(SQLNodeKind::SELECT_STMT), with(nullptr), from(nullptr), where(nullptr),
@@ -1374,22 +1419,35 @@ struct DropTriggerStmt : SQLNode {
 /// Advanced Features
 /// ============================================================================
 
-struct PivotClause : SQLNode {
-    SQLNode* table_expr;
-    FunctionCall* aggregate;
-    SQLNode* pivot_column;
-    std::vector<SQLNode*> pivot_values;
-
-    PivotClause()
-        : SQLNode(SQLNodeKind::PIVOT_CLAUSE), table_expr(nullptr),
-          aggregate(nullptr), pivot_column(nullptr) {}
+/// A PIVOT aggregate or IN value with its optional alias: SUM(amount) AS total, 'Q1' AS q1
+struct PivotItem {
+    SQLNode* expr = nullptr;
+    std::string_view alias;
 };
 
+/// table PIVOT (SUM(x) [AS a], ... FOR col IN ('v' [AS b], ...)) [AS alias]
+struct PivotClause : SQLNode {
+    SQLNode* table_expr;
+    std::vector<PivotItem> aggregates;
+    SQLNode* pivot_column;
+    std::vector<PivotItem> pivot_values;
+    std::string_view alias;                         // alias of the pivoted result
+    std::vector<std::string_view> alias_columns;    // AS p (c1, c2)
+
+    PivotClause()
+        : SQLNode(SQLNodeKind::PIVOT_CLAUSE), table_expr(nullptr), pivot_column(nullptr) {}
+};
+
+/// table UNPIVOT [INCLUDE | EXCLUDE NULLS] (v FOR k IN (a [AS 'x'], b, c)) [AS alias]
 struct UnpivotClause : SQLNode {
     SQLNode* table_expr;
     std::string_view value_column;
     std::string_view name_column;
     std::vector<std::string_view> unpivot_columns;
+    std::vector<std::string_view> unpivot_aliases;  // same length as unpivot_columns; empty for none
+    int nulls = 0;                                  // 0 not written, 1 INCLUDE NULLS, 2 EXCLUDE NULLS
+    std::string_view alias;
+    std::vector<std::string_view> alias_columns;
 
     UnpivotClause()
         : SQLNode(SQLNodeKind::UNPIVOT_CLAUSE), table_expr(nullptr) {}
@@ -1419,27 +1477,6 @@ struct CubeClause : SQLNode {
 
     CubeClause()
         : SQLNode(SQLNodeKind::CUBE_CLAUSE) {}
-};
-
-/// ============================================================================
-/// Oracle Hierarchical Queries
-/// ============================================================================
-
-struct ConnectByClause : SQLNode {
-    SQLNode* condition;
-    bool nocycle;  // NOCYCLE option
-    bool prior_left;  // True if PRIOR on left side
-
-    ConnectByClause()
-        : SQLNode(SQLNodeKind::CONNECT_BY_CLAUSE), condition(nullptr),
-          nocycle(false), prior_left(false) {}
-};
-
-struct StartWithClause : SQLNode {
-    SQLNode* condition;
-
-    StartWithClause()
-        : SQLNode(SQLNodeKind::START_WITH_CLAUSE), condition(nullptr) {}
 };
 
 /// ============================================================================

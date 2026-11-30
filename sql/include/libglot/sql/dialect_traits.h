@@ -745,6 +745,72 @@ enum class IntervalStyle : uint8_t {
     return d == SQLDialect::DuckDB || is_postgres_family(d);
 }
 
+/// What a database says about PIVOT and UNPIVOT
+struct PivotSyntax {
+    bool has = false;               // PIVOT and UNPIVOT exist
+    bool aggregate_alias = false;   // PIVOT (SUM(x) AS total FOR ...)
+    bool several_aggregates = false;
+    bool value_alias = false;       // IN ('Q1' AS q1)
+    bool values_are_names = false;  // SQL Server: IN ([Q1], [Q2])
+    bool include_nulls = false;     // UNPIVOT INCLUDE NULLS
+    bool unpivot_alias = false;     // UNPIVOT (v FOR k IN (a AS 'x'))
+    bool unpivot_alias_literal = false;  // ... the alias is a string, not a name
+    bool needs_alias = false;       // the pivoted table must be named
+};
+
+[[nodiscard]] constexpr PivotSyntax pivot_syntax(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::SQLServer: return {true, false, false, false, true, false, false, false, true};
+        case SQLDialect::Oracle: return {true, true, true, true, false, true, true, true, false};
+        case SQLDialect::Snowflake: return {true, false, false, false, false, true, false, false, false};
+        case SQLDialect::SparkSQL:
+        case SQLDialect::Databricks: return {true, true, true, true, false, true, true, false, false};
+        case SQLDialect::BigQuery: return {true, true, true, true, false, true, true, true, false};
+        default: return {};
+    }
+}
+
+/// WITH [RECURSIVE] name AS (... UNION ALL ... references name ...)
+[[nodiscard]] constexpr bool supports_recursive_cte(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::PostgreSQL: case SQLDialect::CockroachDB: case SQLDialect::Greenplum:
+        case SQLDialect::Redshift: case SQLDialect::MySQL: case SQLDialect::MariaDB: case SQLDialect::TiDB:
+        case SQLDialect::SQLite: case SQLDialect::SQLServer: case SQLDialect::DuckDB: case SQLDialect::BigQuery:
+        case SQLDialect::Snowflake: case SQLDialect::Trino: case SQLDialect::Oracle: case SQLDialect::DB2:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// Written WITH RECURSIVE; SQL Server, Oracle and DB2 write plain WITH
+[[nodiscard]] constexpr bool recursive_keyword(SQLDialect d) noexcept {
+    return d != SQLDialect::SQLServer && d != SQLDialect::Oracle && d != SQLDialect::DB2;
+}
+
+/// Databases whose JSON operators and paths are the same language
+[[nodiscard]] constexpr int json_family(SQLDialect d) noexcept {
+    if (is_postgres_family(d)) return 1;
+    if (d == SQLDialect::MySQL || d == SQLDialect::MariaDB || d == SQLDialect::TiDB) return 2;
+    return 10 + static_cast<int>(d);
+}
+
+/// SQLite, DuckDB and MySQL read a -> '$.a.b[0]'; for SQLite and DuckDB a -> 'a' is a key and a -> 0 an index
+[[nodiscard]] constexpr bool json_arrow_takes_path(SQLDialect d) noexcept {
+    return d == SQLDialect::MySQL || d == SQLDialect::MariaDB || d == SQLDialect::TiDB || d == SQLDialect::SQLite ||
+           d == SQLDialect::DuckDB;
+}
+
+/// t1 ASOF JOIN t2 ...
+[[nodiscard]] constexpr bool supports_asof_join(SQLDialect d) noexcept {
+    return d == SQLDialect::DuckDB || d == SQLDialect::ClickHouse || d == SQLDialect::Snowflake;
+}
+
+/// ASOF JOIN ... MATCH_CONDITION (a >= b) ON equalities, instead of one ON condition
+[[nodiscard]] constexpr bool asof_uses_match_condition(SQLDialect d) noexcept {
+    return d == SQLDialect::Snowflake;
+}
+
 /// UPSERT INTO
 [[nodiscard]] constexpr bool supports_upsert_statement(SQLDialect d) noexcept {
     return d == SQLDialect::CockroachDB;

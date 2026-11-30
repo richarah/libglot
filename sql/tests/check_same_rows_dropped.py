@@ -26,6 +26,17 @@ def make_db():
         db.execute("INSERT INTO u VALUES (?,?)", [rng.randint(0, 4) for _ in range(2)])
     for i in range(5):
         db.execute("INSERT INTO k VALUES (?,?)", [i, i * 10])
+    # a small tree and some JSON documents, for CONNECT BY and JSON path statements
+    db.execute("CREATE TABLE h (id INT, parent INT, name TEXT)")
+    for row in [(1, None, "n1"), (2, 1, "n2"), (3, 1, "n3"), (4, 2, "n4"), (5, 2, "n5"), (6, 3, "n6"),
+                (7, None, "n7"), (8, 7, "n8"), (9, 8, "n9"), (10, 9, "n10")]:
+        db.execute("INSERT INTO h VALUES (?,?,?)", row)
+    db.execute("CREATE TABLE j (id INT, doc TEXT)")
+    for i, doc in enumerate(['{"a":"x","b":{"c":[1,2,{"d":"deep"}]},"n":5,"arr":[10,20,30]}',
+                             '{"a":"y","b":{"c":[7]},"n":6,"arr":[]}',
+                             '{"a":null,"b":{},"n":null}',
+                             '{"x y":{"z":1},"arr":[[1,2],[3,4]]}']):
+        db.execute("INSERT INTO j VALUES (?,?)", (i + 1, doc))
     return db
 
 

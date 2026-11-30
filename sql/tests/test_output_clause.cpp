@@ -1,237 +1,167 @@
 #include <catch2/catch_test_macros.hpp>
-#include "libglot/sql/complete_features.h"
-#include "libglot/util/arena.h"
+#include <libglot/sql/parser.h>
+#include <libglot/sql/generator.h>
+#include <libglot/util/arena.h>
+#include <string>
 
 using namespace libglot::sql;
-using namespace libglot;
-using TK = libsqlglot::TokenType;
+
+namespace {
+
+std::string gen(const std::string& sql, SQLDialect target = SQLDialect::PostgreSQL,
+                SQLDialect source = SQLDialect::PostgreSQL) {
+    libglot::Arena arena;
+    SQLParser parser(arena, sql, source);
+    auto* ast = parser.parse_top_level();
+    SQLGenerator generator(target);
+    return generator.generate(ast);
+}
+
+void check_error(const std::string& sql, SQLDialect target, SQLDialect source = SQLDialect::PostgreSQL) {
+    INFO("input: " << sql << " for dialect " << static_cast<int>(target));
+    CHECK_THROWS_AS(gen(sql, target, source), GenerateError);
+}
+
+constexpr auto kMsSql = SQLDialect::SQLServer;
+constexpr auto kPg = SQLDialect::PostgreSQL;
+
+}  // namespace
+
+// SQL Server's OUTPUT clause: kept for SQL Server, RETURNING where the database has it, an error elsewhere.
+
 
 TEST_CASE("OUTPUT - Basic INSERTED columns", "[sql][output][tsql]") {
-    const char* sql = "OUTPUT INSERTED.id, INSERTED.name";
-
-    Arena arena;
-    CompleteSQLParser parser(arena, sql);
-    parser.advance();
-    auto* stmt = parser.parse_output_clause();
-
-    REQUIRE(stmt != nullptr);
-    REQUIRE(stmt->columns.size() == 2);
-    REQUIRE(stmt->columns[0].first == OutputClause::Target::INSERTED);
-    REQUIRE(stmt->columns[1].first == OutputClause::Target::INSERTED);
+    const std::string sql = R"(INSERT INTO t (a) OUTPUT INSERTED.id, INSERTED.name VALUES (1))";
+    CHECK(gen(sql, kMsSql, kMsSql) == R"(INSERT INTO [t] ([a]) OUTPUT INSERTED.[id], INSERTED.[name] VALUES (1))");
+    CHECK(gen(sql, kPg, kMsSql) == R"(INSERT INTO "t" ("a") VALUES (1) RETURNING "id", "name")");
+    CHECK(gen(sql, SQLDialect::SQLite, kMsSql) == R"(INSERT INTO "t" ("a") VALUES (1) RETURNING "id", "name")");
+    check_error(sql, SQLDialect::MySQL, kMsSql);
+    check_error(sql, SQLDialect::Oracle, kMsSql);
 }
 
 TEST_CASE("OUTPUT - DELETED columns", "[sql][output][tsql]") {
-    const char* sql = "OUTPUT DELETED.id, DELETED.old_value";
-
-    Arena arena;
-    CompleteSQLParser parser(arena, sql);
-    parser.advance();
-    auto* stmt = parser.parse_output_clause();
-
-    REQUIRE(stmt != nullptr);
-    REQUIRE(stmt->columns.size() == 2);
-    REQUIRE(stmt->columns[0].first == OutputClause::Target::DELETED);
-    REQUIRE(stmt->columns[1].first == OutputClause::Target::DELETED);
+    const std::string sql = R"(DELETE FROM t OUTPUT DELETED.id, DELETED.old_value WHERE id = 1)";
+    CHECK(gen(sql, kMsSql, kMsSql) == R"(DELETE FROM [t] OUTPUT DELETED.[id], DELETED.[old_value] WHERE [id] = 1)");
+    CHECK(gen(sql, kPg, kMsSql) == R"(DELETE FROM "t" WHERE "id" = 1 RETURNING "id", "old_value")");
+    CHECK(gen(sql, SQLDialect::SQLite, kMsSql) == R"(DELETE FROM "t" WHERE "id" = 1 RETURNING "id", "old_value")");
+    check_error(sql, SQLDialect::MySQL, kMsSql);
+    check_error(sql, SQLDialect::Oracle, kMsSql);
 }
 
 TEST_CASE("OUTPUT - Mixed INSERTED and DELETED", "[sql][output][tsql]") {
-    const char* sql = "OUTPUT INSERTED.new_val, DELETED.old_val";
-
-    Arena arena;
-    CompleteSQLParser parser(arena, sql);
-    parser.advance();
-    auto* stmt = parser.parse_output_clause();
-
-    REQUIRE(stmt != nullptr);
-    REQUIRE(stmt->columns.size() == 2);
-    REQUIRE(stmt->columns[0].first == OutputClause::Target::INSERTED);
-    REQUIRE(stmt->columns[1].first == OutputClause::Target::DELETED);
+    const std::string sql = R"(UPDATE t SET a = 1 OUTPUT INSERTED.new_val, DELETED.old_val WHERE id = 1)";
+    CHECK(gen(sql, kMsSql, kMsSql) == R"(UPDATE [t] SET [a] = 1 OUTPUT INSERTED.[new_val], DELETED.[old_val] WHERE [id] = 1)");
+    check_error(sql, kPg, kMsSql);
+    check_error(sql, SQLDialect::SQLite, kMsSql);
+    check_error(sql, SQLDialect::MySQL, kMsSql);
+    check_error(sql, SQLDialect::Oracle, kMsSql);
 }
 
 TEST_CASE("OUTPUT - With INTO table", "[sql][output][tsql]") {
-    const char* sql = "OUTPUT INSERTED.id, INSERTED.name INTO @AuditTable";
-
-    Arena arena;
-    CompleteSQLParser parser(arena, sql);
-    parser.advance();
-    auto* stmt = parser.parse_output_clause();
-
-    REQUIRE(stmt != nullptr);
-    REQUIRE(stmt->columns.size() == 2);
-    REQUIRE(stmt->into_table != nullptr);
+    const std::string sql = R"(INSERT INTO t (a) OUTPUT INSERTED.id, INSERTED.name INTO @AuditTable VALUES (1))";
+    CHECK(gen(sql, kMsSql, kMsSql) == R"(INSERT INTO [t] ([a]) OUTPUT INSERTED.[id], INSERTED.[name] INTO @AuditTable VALUES (1))");
+    check_error(sql, kPg, kMsSql);
+    check_error(sql, SQLDialect::SQLite, kMsSql);
+    check_error(sql, SQLDialect::MySQL, kMsSql);
+    check_error(sql, SQLDialect::Oracle, kMsSql);
 }
 
 TEST_CASE("OUTPUT - In INSERT statement", "[sql][output][tsql][complete]") {
-    const char* sql = R"(
-        INSERT INTO employees (name, salary)
-        OUTPUT INSERTED.id, INSERTED.name, INSERTED.salary
-        VALUES ('John Doe', 50000)
-    )";
-
-    Arena arena;
-    CompleteSQLParser parser(arena, sql);
-    auto* stmt = parser.parse();
-
-    REQUIRE(stmt != nullptr);
+    const std::string sql = R"(INSERT INTO employees (name, salary) OUTPUT INSERTED.id, INSERTED.name, INSERTED.salary VALUES ('John Doe', 50000))";
+    CHECK(gen(sql, kMsSql, kMsSql) == R"(INSERT INTO [employees] ([name], [salary]) OUTPUT INSERTED.[id], INSERTED.[name], INSERTED.[salary] VALUES ('John Doe', 50000))");
+    CHECK(gen(sql, kPg, kMsSql) == R"(INSERT INTO "employees" ("name", "salary") VALUES ('John Doe', 50000) RETURNING "id", "name", "salary")");
+    CHECK(gen(sql, SQLDialect::SQLite, kMsSql) == R"(INSERT INTO "employees" ("name", "salary") VALUES ('John Doe', 50000) RETURNING "id", "name", "salary")");
+    check_error(sql, SQLDialect::MySQL, kMsSql);
+    check_error(sql, SQLDialect::Oracle, kMsSql);
 }
 
 TEST_CASE("OUTPUT - In UPDATE statement", "[sql][output][tsql][complete]") {
-    const char* sql = R"(
-        UPDATE employees
-        SET salary = salary * 1.1
-        OUTPUT INSERTED.id, INSERTED.salary, DELETED.salary
-        WHERE department = 'Sales'
-    )";
-
-    Arena arena;
-    CompleteSQLParser parser(arena, sql);
-    auto* stmt = parser.parse();
-
-    REQUIRE(stmt != nullptr);
+    const std::string sql = R"(UPDATE employees SET salary = salary * 1.1 OUTPUT INSERTED.id, INSERTED.salary, DELETED.salary WHERE department = 'Sales')";
+    CHECK(gen(sql, kMsSql, kMsSql) == R"(UPDATE [employees] SET [salary] = [salary] * 1.1 OUTPUT INSERTED.[id], INSERTED.[salary], DELETED.[salary] WHERE [department] = 'Sales')");
+    check_error(sql, kPg, kMsSql);
+    check_error(sql, SQLDialect::SQLite, kMsSql);
+    check_error(sql, SQLDialect::MySQL, kMsSql);
+    check_error(sql, SQLDialect::Oracle, kMsSql);
 }
 
 TEST_CASE("OUTPUT - In DELETE statement", "[sql][output][tsql][complete]") {
-    const char* sql = R"(
-        DELETE FROM employees
-        OUTPUT DELETED.id, DELETED.name, DELETED.salary
-        WHERE termination_date < '2020-01-01'
-    )";
-
-    Arena arena;
-    CompleteSQLParser parser(arena, sql);
-    auto* stmt = parser.parse();
-
-    REQUIRE(stmt != nullptr);
+    const std::string sql = R"(DELETE FROM employees OUTPUT DELETED.id, DELETED.name, DELETED.salary WHERE termination_date < '2020-01-01')";
+    CHECK(gen(sql, kMsSql, kMsSql) == R"(DELETE FROM [employees] OUTPUT DELETED.[id], DELETED.[name], DELETED.[salary] WHERE [termination_date] < '2020-01-01')");
+    CHECK(gen(sql, kPg, kMsSql) == R"(DELETE FROM "employees" WHERE "termination_date" < '2020-01-01' RETURNING "id", "name", "salary")");
+    CHECK(gen(sql, SQLDialect::SQLite, kMsSql) == R"(DELETE FROM "employees" WHERE "termination_date" < '2020-01-01' RETURNING "id", "name", "salary")");
+    check_error(sql, SQLDialect::MySQL, kMsSql);
+    check_error(sql, SQLDialect::Oracle, kMsSql);
 }
 
 TEST_CASE("OUTPUT - Generator output", "[sql][output][generator]") {
-    const char* sql = "OUTPUT INSERTED.id, DELETED.old_value INTO @log";
-
-    Arena arena;
-    CompleteSQLParser parser(arena, sql);
-    parser.advance();
-    auto* stmt = parser.parse_output_clause();
-
-    REQUIRE(stmt != nullptr);
-
-    class TestGenerator : public CompleteSQLGenerator<TestGenerator> {
-    public:
-        using CompleteSQLGenerator::CompleteSQLGenerator;
-        std::string generate(OutputClause* output) {
-            visit_output_clause(output);
-            return get_output();
-        }
-    };
-
-    TestGenerator gen(arena, SQLDialect::TSQL);
-    std::string result = gen.generate(stmt);
-
-    REQUIRE(result.find("OUTPUT") != std::string::npos);
-    REQUIRE(result.find("INSERTED") != std::string::npos);
-    REQUIRE(result.find("DELETED") != std::string::npos);
-    REQUIRE(result.find("INTO") != std::string::npos);
+    const std::string sql = R"(UPDATE t SET a = 1 OUTPUT INSERTED.id, DELETED.old_value INTO @log WHERE id = 2)";
+    CHECK(gen(sql, kMsSql, kMsSql) == R"(UPDATE [t] SET [a] = 1 OUTPUT INSERTED.[id], DELETED.[old_value] INTO @log WHERE [id] = 2)");
+    check_error(sql, kPg, kMsSql);
+    check_error(sql, SQLDialect::SQLite, kMsSql);
+    check_error(sql, SQLDialect::MySQL, kMsSql);
+    check_error(sql, SQLDialect::Oracle, kMsSql);
 }
 
 TEST_CASE("OUTPUT - Single column", "[sql][output][tsql]") {
-    const char* sql = "OUTPUT INSERTED.created_at";
-
-    Arena arena;
-    CompleteSQLParser parser(arena, sql);
-    parser.advance();
-    auto* stmt = parser.parse_output_clause();
-
-    REQUIRE(stmt != nullptr);
-    REQUIRE(stmt->columns.size() == 1);
+    const std::string sql = R"(INSERT INTO t (a) OUTPUT INSERTED.created_at VALUES (1))";
+    CHECK(gen(sql, kMsSql, kMsSql) == R"(INSERT INTO [t] ([a]) OUTPUT INSERTED.[created_at] VALUES (1))");
+    CHECK(gen(sql, kPg, kMsSql) == R"(INSERT INTO "t" ("a") VALUES (1) RETURNING "created_at")");
+    CHECK(gen(sql, SQLDialect::SQLite, kMsSql) == R"(INSERT INTO "t" ("a") VALUES (1) RETURNING "created_at")");
+    check_error(sql, SQLDialect::MySQL, kMsSql);
+    check_error(sql, SQLDialect::Oracle, kMsSql);
 }
 
 TEST_CASE("OUTPUT - Many columns", "[sql][output][tsql]") {
-    const char* sql = "OUTPUT INSERTED.id, INSERTED.name, INSERTED.email, INSERTED.phone, INSERTED.address";
-
-    Arena arena;
-    CompleteSQLParser parser(arena, sql);
-    parser.advance();
-    auto* stmt = parser.parse_output_clause();
-
-    REQUIRE(stmt != nullptr);
-    REQUIRE(stmt->columns.size() == 5);
+    const std::string sql = R"(INSERT INTO t (a) OUTPUT INSERTED.id, INSERTED.name, INSERTED.email, INSERTED.phone, INSERTED.address VALUES (1))";
+    CHECK(gen(sql, kMsSql, kMsSql) == R"(INSERT INTO [t] ([a]) OUTPUT INSERTED.[id], INSERTED.[name], INSERTED.[email], INSERTED.[phone], INSERTED.[address] VALUES (1))");
+    CHECK(gen(sql, kPg, kMsSql) == R"(INSERT INTO "t" ("a") VALUES (1) RETURNING "id", "name", "email", "phone", "address")");
+    CHECK(gen(sql, SQLDialect::SQLite, kMsSql) == R"(INSERT INTO "t" ("a") VALUES (1) RETURNING "id", "name", "email", "phone", "address")");
+    check_error(sql, SQLDialect::MySQL, kMsSql);
+    check_error(sql, SQLDialect::Oracle, kMsSql);
 }
 
 TEST_CASE("OUTPUT - With table variable", "[sql][output][tsql]") {
-    const char* sql = R"(
-        DECLARE @MyTableVar TABLE (id INT, name VARCHAR(50));
-
-        INSERT INTO employees (name, department)
-        OUTPUT INSERTED.id, INSERTED.name INTO @MyTableVar
-        VALUES ('Jane Smith', 'IT');
-    )";
-
-    Arena arena;
-    CompleteSQLParser parser(arena, sql);
-    auto* stmt = parser.parse();
-
-    REQUIRE(stmt != nullptr);
+    const std::string sql = R"(INSERT INTO employees (name, department) OUTPUT INSERTED.id, INSERTED.name INTO @MyTableVar VALUES ('Jane Smith', 'IT'))";
+    CHECK(gen(sql, kMsSql, kMsSql) == R"(INSERT INTO [employees] ([name], [department]) OUTPUT INSERTED.[id], INSERTED.[name] INTO @MyTableVar VALUES ('Jane Smith', 'IT'))");
+    check_error(sql, kPg, kMsSql);
+    check_error(sql, SQLDialect::SQLite, kMsSql);
+    check_error(sql, SQLDialect::MySQL, kMsSql);
+    check_error(sql, SQLDialect::Oracle, kMsSql);
 }
 
 TEST_CASE("OUTPUT - In MERGE statement", "[sql][output][tsql][complete]") {
-    const char* sql = R"(
-        MERGE INTO target AS t
-        USING source AS s ON t.id = s.id
-        WHEN MATCHED THEN UPDATE SET t.value = s.value
-        WHEN NOT MATCHED THEN INSERT (id, value) VALUES (s.id, s.value)
-        OUTPUT INSERTED.id, INSERTED.value, DELETED.value;
-    )";
-
-    Arena arena;
-    CompleteSQLParser parser(arena, sql);
-    auto* stmt = parser.parse();
-
-    REQUIRE(stmt != nullptr);
+    const std::string sql = R"(MERGE INTO target AS t USING source AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.value = s.value WHEN NOT MATCHED THEN INSERT (id, value) VALUES (s.id, s.value) OUTPUT INSERTED.id, INSERTED.value, DELETED.value)";
+    CHECK(gen(sql, kMsSql, kMsSql) == R"(MERGE INTO [target] AS [t] USING [source] AS [s] ON [t].[id] = [s].[id] WHEN MATCHED THEN UPDATE SET [value] = [s].[value] WHEN NOT MATCHED THEN INSERT ([id], [value]) VALUES ([s].[id], [s].[value]) OUTPUT INSERTED.[id], INSERTED.[value], DELETED.[value])");
+    check_error(sql, kPg, kMsSql);
+    check_error(sql, SQLDialect::SQLite, kMsSql);
+    check_error(sql, SQLDialect::MySQL, kMsSql);
+    check_error(sql, SQLDialect::Oracle, kMsSql);
 }
 
 TEST_CASE("OUTPUT - Audit trail pattern", "[sql][output][tsql]") {
-    const char* sql = R"(
-        UPDATE inventory
-        SET quantity = quantity - 10
-        OUTPUT
-            INSERTED.product_id,
-            DELETED.quantity AS old_qty,
-            INSERTED.quantity AS new_qty,
-            GETDATE() AS change_date
-        INTO inventory_audit
-        WHERE product_id = 123
-    )";
-
-    Arena arena;
-    CompleteSQLParser parser(arena, sql);
-    auto* stmt = parser.parse();
-
-    REQUIRE(stmt != nullptr);
+    const std::string sql = R"(UPDATE inventory SET quantity = quantity - 10 OUTPUT INSERTED.product_id, DELETED.quantity AS old_qty, INSERTED.quantity AS new_qty, GETDATE() AS change_date INTO inventory_audit WHERE product_id = 123)";
+    CHECK(gen(sql, kMsSql, kMsSql) == R"(UPDATE [inventory] SET [quantity] = [quantity] - 10 OUTPUT INSERTED.[product_id], DELETED.[quantity] AS [old_qty], INSERTED.[quantity] AS [new_qty], GETDATE() AS [change_date] INTO [inventory_audit] WHERE [product_id] = 123)");
+    check_error(sql, kPg, kMsSql);
+    check_error(sql, SQLDialect::SQLite, kMsSql);
+    check_error(sql, SQLDialect::MySQL, kMsSql);
+    check_error(sql, SQLDialect::Oracle, kMsSql);
 }
 
 TEST_CASE("OUTPUT - Without INTO clause", "[sql][output][tsql]") {
-    const char* sql = R"(
-        DELETE FROM old_records
-        OUTPUT DELETED.*
-        WHERE created_date < '2015-01-01'
-    )";
-
-    Arena arena;
-    CompleteSQLParser parser(arena, sql);
-    auto* stmt = parser.parse();
-
-    REQUIRE(stmt != nullptr);
+    const std::string sql = R"(DELETE FROM old_records OUTPUT DELETED.* WHERE created_date < '2015-01-01')";
+    CHECK(gen(sql, kMsSql, kMsSql) == R"(DELETE FROM [old_records] OUTPUT DELETED.* WHERE [created_date] < '2015-01-01')");
+    CHECK(gen(sql, kPg, kMsSql) == R"(DELETE FROM "old_records" WHERE "created_date" < '2015-01-01' RETURNING *)");
+    CHECK(gen(sql, SQLDialect::SQLite, kMsSql) == R"(DELETE FROM "old_records" WHERE "created_date" < '2015-01-01' RETURNING *)");
+    check_error(sql, SQLDialect::MySQL, kMsSql);
+    check_error(sql, SQLDialect::Oracle, kMsSql);
 }
 
 TEST_CASE("OUTPUT - Temp table destination", "[sql][output][tsql]") {
-    const char* sql = R"(
-        INSERT INTO employees (name)
-        OUTPUT INSERTED.id, INSERTED.name INTO #temp_employees
-        SELECT name FROM staging_employees
-    )";
-
-    Arena arena;
-    CompleteSQLParser parser(arena, sql);
-    auto* stmt = parser.parse();
-
-    REQUIRE(stmt != nullptr);
+    const std::string sql = R"(INSERT INTO employees (name) OUTPUT INSERTED.id, INSERTED.name INTO #temp_employees SELECT name FROM staging_employees)";
+    CHECK(gen(sql, kMsSql, kMsSql) == R"(INSERT INTO [employees] ([name]) OUTPUT INSERTED.[id], INSERTED.[name] INTO #temp_employees SELECT [name] FROM [staging_employees])");
+    check_error(sql, kPg, kMsSql);
+    check_error(sql, SQLDialect::SQLite, kMsSql);
+    check_error(sql, SQLDialect::MySQL, kMsSql);
+    check_error(sql, SQLDialect::Oracle, kMsSql);
 }
+

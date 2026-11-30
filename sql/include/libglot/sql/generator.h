@@ -606,12 +606,22 @@ private:
             write_identifier(col->column);
             return;
         }
+        // Oracle's hierarchical pseudo columns are words, not names: "LEVEL" in quotes is a column called LEVEL
+        if (col->table.empty() && this->dialect() == SQLDialect::Oracle &&
+            (word_is(col->column, "CONNECT_BY_ISLEAF") || word_is(col->column, "CONNECT_BY_ISCYCLE") ||
+             (hierarchical_depth_ > 0 && word_is(col->column, "LEVEL")))) {
+            this->write(word_is(col->column, "LEVEL") ? "LEVEL" : (word_is(col->column, "CONNECT_BY_ISLEAF") ? "CONNECT_BY_ISLEAF" : "CONNECT_BY_ISCYCLE"));
+            return;
+        }
         if (!col->table.empty()) {
             write_qualified_name(col->table);
             write('.');
         }
         write_identifier(col->column);
     }
+
+    /// How many Oracle queries with CONNECT BY the node being written is inside
+    int hierarchical_depth_ = 0;
 
     void visit_literal(Literal* lit) {
         std::string_view val = lit->value;
@@ -945,7 +955,7 @@ private:
     void write_with_clause(SelectStmt* stmt) {
         if (stmt->with && !stmt->with->ctes.empty()) {
             this->write("WITH");
-            if (stmt->with->recursive) {
+            if (stmt->with->recursive && recursive_keyword(this->dialect())) {
                 this->space();
                 this->write("RECURSIVE");
             }
@@ -964,7 +974,207 @@ private:
         visit(stmt->qualify->condition);
     }
 
+    // ------------------------------------------------------------------
+    // Oracle CONNECT BY
+    // ------------------------------------------------------------------
+
+    /// Calls f on node and every expression node under it that the walker knows about
+    template <class F>
+    static void walk_expr(SQLNode* node, F& f) {
+        if (!node) return;
+        f(node);
+        switch (node->type) {
+            case SQLNodeKind::UNARY_OP: walk_expr(static_cast<UnaryOp*>(node)->operand, f); break;
+            case SQLNodeKind::BINARY_OP: {
+                auto* b = static_cast<BinaryOp*>(node);
+                walk_expr(b->left, f); walk_expr(b->right, f); walk_expr(b->escape, f);
+                break;
+            }
+            case SQLNodeKind::FUNCTION_CALL:
+                for (auto* a : static_cast<FunctionCall*>(node)->args) walk_expr(a, f);
+                walk_expr(static_cast<FunctionCall*>(node)->filter, f);
+                break;
+            case SQLNodeKind::WINDOW_FUNCTION: {
+                auto* w = static_cast<WindowFunction*>(node);
+                for (auto* a : w->args) walk_expr(a, f);
+                if (w->over) {
+                    for (auto* a : w->over->partition_by) walk_expr(a, f);
+                    for (auto* o : w->over->order_by) walk_expr(o, f);
+                }
+                break;
+            }
+            case SQLNodeKind::CASE_EXPR: {
+                auto* c = static_cast<CaseExpr*>(node);
+                walk_expr(c->case_value, f);
+                for (auto& w : c->when_clauses) { walk_expr(w.first, f); walk_expr(w.second, f); }
+                walk_expr(c->else_expr, f);
+                break;
+            }
+            case SQLNodeKind::CAST_EXPR: walk_expr(static_cast<CastExpr*>(node)->expr, f); break;
+            case SQLNodeKind::COALESCE_EXPR:
+                for (auto* a : static_cast<CoalesceExpr*>(node)->args) walk_expr(a, f);
+                break;
+            case SQLNodeKind::NULLIF_EXPR:
+                walk_expr(static_cast<NullifExpr*>(node)->expr1, f);
+                walk_expr(static_cast<NullifExpr*>(node)->expr2, f);
+                break;
+            case SQLNodeKind::BETWEEN_EXPR: {
+                auto* b = static_cast<BetweenExpr*>(node);
+                walk_expr(b->expr, f); walk_expr(b->lower, f); walk_expr(b->upper, f);
+                break;
+            }
+            case SQLNodeKind::IN_EXPR: {
+                auto* in = static_cast<InExpr*>(node);
+                walk_expr(in->expr, f);
+                for (auto* v : in->values) walk_expr(v, f);
+                break;
+            }
+            case SQLNodeKind::ALIAS: walk_expr(static_cast<Alias*>(node)->expr, f); break;
+            case SQLNodeKind::ORDER_BY_ITEM: walk_expr(static_cast<OrderByItem*>(node)->expr, f); break;
+            default: break;
+        }
+    }
+
+    static bool word_is(std::string_view text, std::string_view upper) noexcept {
+        if (text.size() != upper.size()) return false;
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (std::toupper(static_cast<unsigned char>(text[i])) != upper[i]) return false;
+        }
+        return true;
+    }
+
+    /// START WITH ... CONNECT BY PRIOR child = parent as WITH RECURSIVE, when the query is the simple form
+    void write_connect_by_as_recursive_cte(SelectStmt* stmt) {
+        if (!supports_recursive_cte(this->dialect())) unsupported("CONNECT BY");
+        if (!stmt->connect_by) unsupported("START WITH without CONNECT BY");
+        if (stmt->connect_nocycle) unsupported("CONNECT BY NOCYCLE");
+        if (stmt->order_siblings) unsupported("ORDER SIBLINGS BY");
+        if (!stmt->from || stmt->from->type != SQLNodeKind::TABLE_REF) unsupported("CONNECT BY over anything but one table");
+        auto* table = static_cast<TableRef*>(stmt->from);
+
+        // CONNECT BY PRIOR a = b, or CONNECT BY b = PRIOR a
+        auto* cond = stmt->connect_by;
+        if (cond->type != SQLNodeKind::BINARY_OP || static_cast<BinaryOp*>(cond)->op != TK::EQ) {
+            unsupported("CONNECT BY condition other than PRIOR column = column");
+        }
+        auto* eq = static_cast<BinaryOp*>(cond);
+        auto is_prior = [](SQLNode* n) {
+            return n->type == SQLNodeKind::UNARY_OP && static_cast<UnaryOp*>(n)->op == TK::PRIOR &&
+                   static_cast<UnaryOp*>(n)->operand->type == SQLNodeKind::COLUMN;
+        };
+        SQLNode* prior_side = nullptr;
+        SQLNode* child_side = nullptr;
+        if (is_prior(eq->left)) { prior_side = eq->left; child_side = eq->right; }
+        else if (is_prior(eq->right)) { prior_side = eq->right; child_side = eq->left; }
+        if (!prior_side || child_side->type != SQLNodeKind::COLUMN) {
+            unsupported("CONNECT BY condition other than PRIOR column = column");
+        }
+        const auto parent_name = static_cast<Column*>(static_cast<UnaryOp*>(prior_side)->operand)->column;
+        const auto child_name = static_cast<Column*>(child_side)->column;
+
+        // LEVEL is the depth; the other hierarchical pseudo columns have no equivalent here
+        std::string_view level_name;
+        bool bad = false;
+        bool level_mismatch = false;
+        bool has_star = false;
+        std::string what;
+        auto check = [&](SQLNode* n) {
+            if (n->type == SQLNodeKind::STAR) has_star = true;
+            if (n->type == SQLNodeKind::UNARY_OP) {
+                const auto op = static_cast<UnaryOp*>(n)->op;
+                if (op == TK::CONNECT_BY_ROOT) { bad = true; what = "CONNECT_BY_ROOT"; }
+                if (op == TK::PRIOR) { bad = true; what = "PRIOR outside CONNECT BY"; }
+            } else if (n->type == SQLNodeKind::FUNCTION_CALL) {
+                if (word_is(static_cast<FunctionCall*>(n)->name, "SYS_CONNECT_BY_PATH")) { bad = true; what = "SYS_CONNECT_BY_PATH"; }
+            } else if (n->type == SQLNodeKind::COLUMN) {
+                auto* c = static_cast<Column*>(n);
+                if (word_is(c->column, "CONNECT_BY_ISLEAF") || word_is(c->column, "CONNECT_BY_ISCYCLE")) {
+                    bad = true; what = std::string(c->column);
+                } else if (c->table.empty() && word_is(c->column, "LEVEL")) {
+                    if (level_name.empty()) level_name = c->column;
+                    else if (level_name != c->column) level_mismatch = true;
+                }
+            }
+        };
+        for (auto* col : stmt->columns) walk_expr(col, check);
+        walk_expr(stmt->where, check);
+        walk_expr(stmt->having, check);
+        for (auto* g : stmt->group_by) walk_expr(g, check);
+        for (auto* o : stmt->order_by) walk_expr(o->expr, check);
+        if (bad) unsupported(what + " in a hierarchical query");
+        if (level_mismatch) unsupported("LEVEL written in different letter cases");
+        if (!level_name.empty() && has_star) unsupported("LEVEL together with * in a hierarchical query");
+        // START WITH is checked on its own: LEVEL there would be 1
+        bool start_bad = false;
+        auto check_start = [&](SQLNode* n) {
+            if (n->type == SQLNodeKind::UNARY_OP || n->type == SQLNodeKind::FUNCTION_CALL ||
+                (n->type == SQLNodeKind::COLUMN && static_cast<Column*>(n)->table.empty() &&
+                 (word_is(static_cast<Column*>(n)->column, "LEVEL") ||
+                  word_is(static_cast<Column*>(n)->column, "CONNECT_BY_ISLEAF")))) {
+                if (n->type != SQLNodeKind::FUNCTION_CALL) start_bad = true;
+                else if (word_is(static_cast<FunctionCall*>(n)->name, "SYS_CONNECT_BY_PATH")) start_bad = true;
+            }
+        };
+        walk_expr(stmt->start_with, check_start);
+        if (start_bad) unsupported("START WITH that uses LEVEL or a hierarchical operator");
+
+        const std::string_view cte_name = "_hierarchy";
+        const std::string_view alias = !table->alias.empty() ? table->alias : table->table;
+
+        Literal one("1");
+        Star star;
+        star.table = alias;
+        Literal level_start("1");
+        Alias level_alias_base(&level_start, level_name);
+        Column cte_level(cte_name, level_name);
+        Literal level_step("1");
+        BinaryOp level_plus(TK::PLUS, &cte_level, &level_step);
+        Alias level_alias_rec(&level_plus, level_name);
+
+        SelectStmt base;
+        base.columns.push_back(&star);
+        if (!level_name.empty()) base.columns.push_back(&level_alias_base);
+        base.from = table;
+        base.where = stmt->start_with;
+
+        TableRef cte_ref(cte_name);
+        Column parent_col(cte_name, parent_name);
+        Column child_col(alias, child_name);
+        BinaryOp join_cond(TK::EQ, &parent_col, &child_col);
+        JoinClause join(JoinType::INNER, table, &cte_ref, &join_cond);
+        SelectStmt step;
+        step.columns.push_back(&star);
+        if (!level_name.empty()) step.columns.push_back(&level_alias_rec);
+        step.from = &join;
+
+        UnionStmt both(&base, &step, true);
+        CTE cte(cte_name, &both);
+        WithClause with;
+        if (stmt->with) with.ctes = stmt->with->ctes;
+        with.ctes.push_back(&cte);
+        with.recursive = true;
+
+        TableRef outer_ref(cte_name);
+        outer_ref.alias = alias;
+        // The statement is written with the new WITH and FROM, then put back as it was
+        struct Restore {
+            SelectStmt* s; WithClause* with; SQLNode* from; SQLNode* start_with; SQLNode* connect_by;
+            ~Restore() { s->with = with; s->from = from; s->start_with = start_with; s->connect_by = connect_by; }
+        } restore{stmt, stmt->with, stmt->from, stmt->start_with, stmt->connect_by};
+        stmt->with = &with;
+        stmt->from = &outer_ref;
+        stmt->start_with = nullptr;
+        stmt->connect_by = nullptr;
+        write_select(stmt);
+    }
+
     void write_select(SelectStmt* stmt) {
+        struct Hier { int& depth; bool on; Hier(int& d, bool o) : depth(d), on(o) { if (on) ++depth; } ~Hier() { if (on) --depth; } }
+            hier{hierarchical_depth_, this->dialect() == SQLDialect::Oracle && stmt->connect_by != nullptr};
+        if ((stmt->start_with || stmt->connect_by || stmt->order_siblings) && this->dialect() != SQLDialect::Oracle) {
+            write_connect_by_as_recursive_cte(stmt);
+            return;
+        }
         if (stmt->qualify && !supports_qualify(this->dialect())) {
             write_qualify_as_subquery(stmt);
             return;
@@ -1021,6 +1231,16 @@ private:
             visit(stmt->where);
         }
 
+        // Oracle hierarchical query
+        if (stmt->start_with) {
+            this->write(" START WITH ");
+            visit(stmt->start_with);
+        }
+        if (stmt->connect_by) {
+            this->write(stmt->connect_nocycle ? " CONNECT BY NOCYCLE " : " CONNECT BY ");
+            visit(stmt->connect_by);
+        }
+
         // GROUP BY clause
         if (!stmt->group_by.empty()) {
             this->space();
@@ -1054,7 +1274,7 @@ private:
         // ORDER BY clause
         if (!stmt->order_by.empty()) {
             this->space();
-            this->write("ORDER BY");
+            this->write(stmt->order_siblings ? "ORDER SIBLINGS BY" : "ORDER BY");
             this->space();
             this->write_list(stmt->order_by, [this](OrderByItem* item) {
                 visit(item);
@@ -2065,7 +2285,103 @@ private:
         return lower_name(static_cast<Literal*>(node)->value) == "true";
     }
 
+    /// a AND b AND c as a list; a condition that is not an AND is one item
+    static void split_and(SQLNode* cond, std::vector<SQLNode*>& out) {
+        if (cond && cond->type == SQLNodeKind::BINARY_OP && static_cast<BinaryOp*>(cond)->op == TK::AND) {
+            split_and(static_cast<BinaryOp*>(cond)->left, out);
+            split_and(static_cast<BinaryOp*>(cond)->right, out);
+        } else if (cond) {
+            out.push_back(cond);
+        }
+    }
+
+    static bool is_inequality(SQLNode* n) {
+        if (!n || n->type != SQLNodeKind::BINARY_OP) return false;
+        const auto op = static_cast<BinaryOp*>(n)->op;
+        return op == TK::LT || op == TK::LTE || op == TK::GT || op == TK::GTE;
+    }
+
+    static bool is_equality(SQLNode* n) {
+        return n && n->type == SQLNodeKind::BINARY_OP && static_cast<BinaryOp*>(n)->op == TK::EQ;
+    }
+
+    /// DuckDB and ClickHouse: ASOF [LEFT] JOIN t ON k = k AND a >= b. Snowflake: ASOF JOIN t MATCH_CONDITION (a >= b) ON k = k.
+    /// The two forms are exchanged only when the condition is equalities and exactly one inequality.
+    void visit_asof_join(JoinClause* join) {
+        const auto dialect = this->dialect();
+        if (!supports_asof_join(dialect)) unsupported("ASOF JOIN");
+        if (join->join_type != JoinType::INNER && join->join_type != JoinType::LEFT &&
+            !(dialect == SQLDialect::DuckDB && (join->join_type == JoinType::RIGHT || join->join_type == JoinType::FULL))) {
+            unsupported("this kind of ASOF JOIN");
+        }
+        if (dialect == SQLDialect::Snowflake && join->join_type != JoinType::INNER) unsupported("ASOF LEFT JOIN");
+        std::deque<BinaryOp> tmp;
+        SQLNode* on = join->condition;
+        SQLNode* match = join->match_condition;
+        const bool want_match = asof_uses_match_condition(dialect);
+        if (match && !want_match) {
+            // MATCH_CONDITION (ineq) ON eqs  ->  ON eqs AND ineq
+            if (!is_inequality(match)) unsupported("ASOF JOIN whose MATCH_CONDITION is not one comparison");
+            if (!join->using_columns.empty()) unsupported("ASOF JOIN with MATCH_CONDITION and USING");
+            if (!on) {
+                on = match;
+            } else {
+                tmp.emplace_back(TK::AND, on, match);
+                on = &tmp.back();
+            }
+            match = nullptr;
+        } else if (!match && want_match && (on || !join->using_columns.empty())) {
+            if (!join->using_columns.empty()) unsupported("ASOF JOIN ... USING");
+            std::vector<SQLNode*> parts;
+            split_and(on, parts);
+            SQLNode* ineq = nullptr;
+            SQLNode* rest = nullptr;
+            for (auto* part : parts) {
+                if (is_inequality(part) && !ineq) {
+                    ineq = part;
+                } else if (is_equality(part)) {
+                    if (rest) { tmp.emplace_back(TK::AND, rest, part); rest = &tmp.back(); } else { rest = part; }
+                } else {
+                    unsupported("ASOF JOIN condition that is not equalities and exactly one inequality");
+                }
+            }
+            if (!ineq) unsupported("ASOF JOIN condition without an inequality");
+            match = ineq;
+            on = rest;
+        } else if (!match && want_match) {
+            unsupported("ASOF JOIN without a condition");
+        }
+        if (dialect == SQLDialect::ClickHouse && on == nullptr && join->using_columns.empty()) {
+            unsupported("ASOF JOIN without a condition");
+        }
+        visit(join->left_table);
+        this->space();
+        this->write(join->join_type == JoinType::LEFT ? "ASOF LEFT JOIN"
+                    : join->join_type == JoinType::RIGHT ? "ASOF RIGHT JOIN"
+                    : join->join_type == JoinType::FULL ? "ASOF FULL JOIN" : "ASOF JOIN");
+        this->space();
+        visit(join->right_table);
+        if (match) {
+            this->write(" MATCH_CONDITION (");
+            visit(match);
+            this->write(')');
+        }
+        if (on) {
+            this->write(" ON ");
+            visit(on);
+        }
+        if (!join->using_columns.empty()) {
+            this->write(" USING (");
+            this->write_list(join->using_columns, [this](std::string_view col) { write_identifier(col); });
+            this->write(')');
+        }
+    }
+
     void visit_join_clause(JoinClause* join) {
+        if (join->asof) {
+            visit_asof_join(join);
+            return;
+        }
         visit(join->left_table);
         this->space();
 
@@ -2669,6 +2985,8 @@ private:
             case TK::NOT: return "NOT";
             case TK::MINUS: return "-";
             case TK::PLUS: return "+";
+            case TK::PRIOR: return "PRIOR";
+            case TK::CONNECT_BY_ROOT: return "CONNECT_BY_ROOT";
             // IS NULL / IS NOT NULL are handled as binary operators in most SQL parsers
             default: return "?";
         }
@@ -2892,23 +3210,236 @@ private:
         this->write(']');
     }
 
-    void visit_json_expr(JsonExpr* json) {
-        visit(json->json_expr);
-        switch (json->op_type) {
-            case JsonExpr::OpType::ARROW:
-                this->write("->");
+    using JsonForm = JsonExpr::Form;
+    using JsonResult = JsonExpr::Result;
+
+    /// Whether the database says a JSON access in this form, with this result, and means the same by it
+    [[nodiscard]] static bool json_native(JsonForm form, JsonResult result, SQLDialect d) noexcept {
+        const bool json = result == JsonResult::Json;
+        const bool text = result == JsonResult::Text;
+        switch (form) {
+            case JsonForm::PgArrow:
+            case JsonForm::PgHashArrow:
+                return (json || text) && is_postgres_family(d);
+            case JsonForm::PathArrow:
+                return (json || text) && (d == SQLDialect::MySQL || d == SQLDialect::TiDB || d == SQLDialect::SQLite ||
+                                          d == SQLDialect::DuckDB);
+            case JsonForm::FnExtract:
+                if (text) return d == SQLDialect::SQLite;
+                return json && (d == SQLDialect::MySQL || d == SQLDialect::MariaDB || d == SQLDialect::TiDB ||
+                                d == SQLDialect::BigQuery || d == SQLDialect::DuckDB);
+            case JsonForm::FnUnquote:
+                return text && (d == SQLDialect::MySQL || d == SQLDialect::MariaDB || d == SQLDialect::TiDB);
+            case JsonForm::FnValue:
+                return result == JsonResult::TextScalar &&
+                       (d == SQLDialect::SQLServer || d == SQLDialect::Oracle || d == SQLDialect::BigQuery);
+            case JsonForm::FnExtractScalar:
+                return result == JsonResult::TextScalar && d == SQLDialect::BigQuery;
+            case JsonForm::FnQuery:
+                if (json) return d == SQLDialect::BigQuery;
+                return result == JsonResult::JsonComposite && (d == SQLDialect::SQLServer || d == SQLDialect::Oracle);
+            case JsonForm::SnowColon:
+            case JsonForm::SnowGetPath:
+                return json && d == SQLDialect::Snowflake;
+        }
+        return false;
+    }
+
+    /// The form a database says for a JSON access of this kind, when it has one
+    [[nodiscard]] static std::optional<JsonForm> json_canonical(JsonResult result, SQLDialect d, bool base_is_column) noexcept {
+        switch (result) {
+            case JsonResult::Json:
+                if (is_postgres_family(d)) return JsonForm::PgArrow;
+                if (d == SQLDialect::MySQL || d == SQLDialect::TiDB) return base_is_column ? JsonForm::PathArrow : JsonForm::FnExtract;
+                if (d == SQLDialect::MariaDB) return JsonForm::FnExtract;
+                if (d == SQLDialect::SQLite || d == SQLDialect::DuckDB) return JsonForm::PathArrow;
+                if (d == SQLDialect::BigQuery) return JsonForm::FnQuery;
+                if (d == SQLDialect::Snowflake) return JsonForm::SnowColon;
+                return std::nullopt;
+            case JsonResult::Text:
+                if (is_postgres_family(d)) return JsonForm::PgArrow;
+                if (d == SQLDialect::MySQL || d == SQLDialect::TiDB) return base_is_column ? JsonForm::PathArrow : JsonForm::FnUnquote;
+                if (d == SQLDialect::MariaDB) return JsonForm::FnUnquote;
+                if (d == SQLDialect::SQLite || d == SQLDialect::DuckDB) return JsonForm::PathArrow;
+                return std::nullopt;
+            case JsonResult::TextScalar:
+                if (d == SQLDialect::SQLServer || d == SQLDialect::Oracle || d == SQLDialect::BigQuery) return JsonForm::FnValue;
+                return std::nullopt;
+            case JsonResult::JsonComposite:
+                if (d == SQLDialect::SQLServer || d == SQLDialect::Oracle) return JsonForm::FnQuery;
+                return std::nullopt;
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] static bool json_simple_key(const std::string& key) noexcept {
+        if (key.empty() || std::isdigit(static_cast<unsigned char>(key[0]))) return false;
+        for (char c : key) {
+            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') return false;
+        }
+        return true;
+    }
+
+    /// $.a."b c"[0]; with dollar false, a."b c"[0]
+    std::string json_path_text(const std::vector<JsonStep>& steps, bool dollar) const {
+        std::string out = dollar ? "$" : "";
+        bool first = !dollar;
+        for (const auto& st : steps) {
+            if (st.kind == JsonStep::Kind::Dynamic) unsupported("JSON path with a value that is only known when the query runs");
+            if (st.kind == JsonStep::Kind::Index) {
+                out += "[" + std::to_string(st.index) + "]";
+            } else if (json_simple_key(st.key)) {
+                out += (first ? "" : ".") + st.key;
+            } else {
+                if (st.key.find_first_of("\"'\\") != std::string::npos) unsupported("JSON key with a quote or backslash");
+                if (!dollar) unsupported("JSON key that is not a plain name in this path form");
+                out += ".\"" + st.key + "\"";
+            }
+            first = false;
+        }
+        return out;
+    }
+
+    void write_string_literal(const std::string& text) {
+        this->write('\'');
+        for (char c : text) {
+            if (c == '\'') this->write('\'');
+            this->write(c);
+        }
+        this->write('\'');
+    }
+
+    /// The thing a JSON path is applied to, in brackets when it is not a plain term
+    void write_json_base(SQLNode* base) {
+        bool plain = false;
+        switch (base->type) {
+            case SQLNodeKind::COLUMN: case SQLNodeKind::FUNCTION_CALL: case SQLNodeKind::LITERAL:
+            case SQLNodeKind::PARAMETER: case SQLNodeKind::ARRAY_INDEX:
+                plain = true;
                 break;
-            case JsonExpr::OpType::LONG_ARROW:
-                this->write("->>");
+            case SQLNodeKind::JSON_EXPR:
+                plain = static_cast<JsonExpr*>(base)->result == JsonResult::Json;
                 break;
-            case JsonExpr::OpType::HASH_ARROW:
-                this->write("#>");
-                break;
-            case JsonExpr::OpType::HASH_LONG_ARROW:
-                this->write("#>>");
+            default:
                 break;
         }
-        visit(json->key);
+        if (!plain) this->write('(');
+        visit(base);
+        if (!plain) this->write(')');
+    }
+
+    void write_json_function(const char* name, JsonExpr* json, bool dollar) {
+        this->write(name);
+        this->write('(');
+        visit(json->json_expr);
+        this->write(", ");
+        write_string_literal(json_path_text(json->steps, dollar));
+        this->write(')');
+    }
+
+    void visit_json_expr(JsonExpr* json) {
+        const auto d = this->dialect();
+        const bool base_is_column = json->json_expr->type == SQLNodeKind::COLUMN;
+        bool keep = d == json->origin || json_native(json->form, json->result, d);
+        if (json->verbatim()) {
+            // a wildcard, a filter or the like: only a database with the same path language can say it
+            if (!keep || json_family(d) != json_family(json->origin)) {
+                unsupported("equivalent of this JSON path (wildcard, filter or computed key written in another database's form)");
+            }
+            if (json->verbatim_call) {
+                visit_function_call(json->verbatim_call);
+                return;
+            }
+            write_json_base(json->json_expr);
+            this->space();
+            this->write(operator_string(json->verbatim_op));
+            this->space();
+            visit(json->verbatim_rhs);
+            return;
+        }
+        auto form = json->form;
+        if (!keep) {
+            const auto c = json_canonical(json->result, d, base_is_column);
+            if (!c) {
+                unsupported(json->result == JsonResult::TextScalar ? "JSON_VALUE (only a string or number) equivalent"
+                            : json->result == JsonResult::JsonComposite ? "JSON_QUERY (only an object or array) equivalent"
+                            : "JSON path access that means the same");
+            }
+            form = *c;
+        }
+        const bool text = json->result == JsonResult::Text;
+        switch (form) {
+            case JsonForm::PgArrow:
+                write_json_base(json->json_expr);
+                for (size_t i = 0; i < json->steps.size(); ++i) {
+                    const auto& st = json->steps[i];
+                    this->write(text && i + 1 == json->steps.size() ? " ->> " : " -> ");
+                    if (st.kind == JsonStep::Kind::Key) write_string_literal(st.key);
+                    else if (st.kind == JsonStep::Kind::Index) this->write(std::to_string(st.index));
+                    else write_operand(st.expr, kPrecAdditive + 1);
+                }
+                break;
+            case JsonForm::PgHashArrow: {
+                write_json_base(json->json_expr);
+                this->write(text ? " #>> " : " #> ");
+                std::string arr = "{";
+                for (size_t i = 0; i < json->steps.size(); ++i) {
+                    const auto& st = json->steps[i];
+                    if (i) arr += ",";
+                    if (st.kind == JsonStep::Kind::Dynamic) unsupported("JSON path with a value that is only known when the query runs");
+                    if (st.kind == JsonStep::Kind::Index) { arr += std::to_string(st.index); continue; }
+                    if (st.key.find_first_of("\"\\") != std::string::npos) unsupported("JSON key with a quote or backslash");
+                    if (st.key.find_first_of(",{} \t'") != std::string::npos || st.key.empty()) arr += "\"" + st.key + "\"";
+                    else arr += st.key;
+                }
+                arr += "}";
+                write_string_literal(arr);
+                break;
+            }
+            case JsonForm::PathArrow:
+                write_json_base(json->json_expr);
+                this->write(text ? " ->> " : " -> ");
+                if (json->steps.size() == 1 && json->steps[0].kind == JsonStep::Kind::Dynamic) {
+                    if (json->form != JsonForm::PathArrow) unsupported("computed JSON key as a path");
+                    write_operand(json->steps[0].expr, kPrecAdditive + 1);
+                } else {
+                    write_string_literal(json_path_text(json->steps, true));
+                }
+                break;
+            case JsonForm::FnExtract: write_json_function(d == SQLDialect::SQLite ? "json_extract" : "JSON_EXTRACT", json, true); break;
+            case JsonForm::FnUnquote:
+                this->write("JSON_UNQUOTE(");
+                write_json_function("JSON_EXTRACT", json, true);
+                this->write(')');
+                break;
+            case JsonForm::FnValue: write_json_function("JSON_VALUE", json, true); break;
+            case JsonForm::FnExtractScalar:
+                write_json_function(d == SQLDialect::BigQuery || d == json->origin ? "JSON_EXTRACT_SCALAR" : "JSON_VALUE", json, true);
+                break;
+            case JsonForm::FnQuery: write_json_function("JSON_QUERY", json, true); break;
+            case JsonForm::SnowGetPath: write_json_function("GET_PATH", json, false); break;
+            case JsonForm::SnowColon: {
+                write_json_base(json->json_expr);
+                this->write(':');
+                bool first = true;
+                for (const auto& st : json->steps) {
+                    if (st.kind == JsonStep::Kind::Dynamic) unsupported("JSON path with a value that is only known when the query runs");
+                    if (st.kind == JsonStep::Kind::Index) {
+                        this->write("[" + std::to_string(st.index) + "]");
+                    } else {
+                        if (!first) this->write('.');
+                        if (json_simple_key(st.key)) {
+                            this->write(st.key);
+                        } else {
+                            if (st.key.find('"') != std::string::npos) unsupported("JSON key with a quote");
+                            this->write("\"" + st.key + "\"");
+                        }
+                    }
+                    first = false;
+                }
+                break;
+            }
+        }
     }
 
     void visit_regex_match(RegexMatch* regex) {
@@ -4083,44 +4614,99 @@ private:
     // Advanced Feature Visitors
     // ========================================================================
 
+    /// The name a UNPIVOT IN alias stands for: 'x' and x are the same name
+    static std::string unpivot_alias_name(std::string_view alias) {
+        if (alias.size() >= 2 && alias.front() == '\'' && alias.back() == '\'') return std::string(alias.substr(1, alias.size() - 2));
+        if (alias.size() >= 2 && (alias.front() == '"' || alias.front() == '`' || alias.front() == '[')) return std::string(alias.substr(1, alias.size() - 2));
+        return std::string(alias);
+    }
+
+    void write_pivot_alias(std::string_view alias, const std::vector<std::string_view>& columns, bool required) {
+        if (alias.empty()) {
+            if (required) unsupported("PIVOT or UNPIVOT without a name for the result");
+            return;
+        }
+        this->write(this->dialect() == SQLDialect::Oracle ? " " : " AS ");
+        write_identifier(alias);
+        if (!columns.empty()) {
+            if (this->dialect() != SQLDialect::Snowflake) unsupported("column names after a PIVOT alias");
+            this->write(" (");
+            this->write_list(columns, [this](std::string_view col) { write_identifier(col); });
+            this->write(')');
+        }
+    }
+
     void visit_pivot_clause(PivotClause* pivot) {
-        this->write("PIVOT");
-        this->space();
-        this->write('(');
-        if (pivot->aggregate) visit_function_call(pivot->aggregate);
-        this->space();
-        this->write("FOR");
-        this->space();
-        if (pivot->pivot_column) visit(pivot->pivot_column);
-        this->space();
-        this->write("IN");
-        this->space();
-        this->write('(');
-        this->write_list(pivot->pivot_values, [this](SQLNode* val) {
-            visit(val);
-        });
-        this->write(')');
-        this->write(')');
+        const auto syn = pivot_syntax(this->dialect());
+        if (!syn.has) unsupported("PIVOT");
+        if (pivot->aggregates.size() > 1 && !syn.several_aggregates) unsupported("PIVOT with several aggregates");
+        visit(pivot->table_expr);
+        this->write(" PIVOT (");
+        bool first = true;
+        for (auto& agg : pivot->aggregates) {
+            if (!first) this->write(", ");
+            first = false;
+            visit(agg.expr);
+            if (!agg.alias.empty()) {
+                if (!syn.aggregate_alias) unsupported("alias on a PIVOT aggregate");
+                this->write(" AS ");
+                write_identifier(agg.alias);
+            }
+        }
+        this->write(" FOR ");
+        visit(pivot->pivot_column);
+        this->write(" IN (");
+        first = true;
+        for (auto& val : pivot->pivot_values) {
+            const bool is_name = val.expr && val.expr->type == SQLNodeKind::COLUMN;
+            if (syn.values_are_names != is_name) unsupported(syn.values_are_names ? "PIVOT ... IN list of anything but column names" : "PIVOT ... IN list of column names");
+            if (!first) this->write(", ");
+            first = false;
+            visit(val.expr);
+            if (!val.alias.empty()) {
+                if (!syn.value_alias) unsupported("alias on a PIVOT ... IN value");
+                this->write(" AS ");
+                write_identifier(val.alias);
+            }
+        }
+        this->write("))");
+        write_pivot_alias(pivot->alias, pivot->alias_columns, syn.needs_alias);
     }
 
     void visit_unpivot_clause(UnpivotClause* unpivot) {
-        this->write("UNPIVOT");
-        this->space();
-        this->write('(');
+        const auto syn = pivot_syntax(this->dialect());
+        if (!syn.has) unsupported("UNPIVOT");
+        visit(unpivot->table_expr);
+        this->write(" UNPIVOT");
+        if (unpivot->nulls == 1) {
+            if (!syn.include_nulls) unsupported("UNPIVOT INCLUDE NULLS");
+            this->write(" INCLUDE NULLS");
+        } else if (unpivot->nulls == 2 && syn.include_nulls) {
+            this->write(" EXCLUDE NULLS");
+        }
+        this->write(" (");
         write_identifier(unpivot->value_column);
-        this->space();
-        this->write("FOR");
-        this->space();
+        this->write(" FOR ");
         write_identifier(unpivot->name_column);
-        this->space();
-        this->write("IN");
-        this->space();
-        this->write('(');
-        this->write_list(unpivot->unpivot_columns, [this](std::string_view col) {
-            write_identifier(col);
-        });
-        this->write(')');
-        this->write(')');
+        this->write(" IN (");
+        for (size_t i = 0; i < unpivot->unpivot_columns.size(); ++i) {
+            if (i) this->write(", ");
+            write_identifier(unpivot->unpivot_columns[i]);
+            if (i < unpivot->unpivot_aliases.size() && !unpivot->unpivot_aliases[i].empty()) {
+                if (!syn.unpivot_alias) unsupported("alias on an UNPIVOT ... IN column");
+                const auto name = unpivot_alias_name(unpivot->unpivot_aliases[i]);
+                this->write(" AS ");
+                if (syn.unpivot_alias_literal) {
+                    this->write('\'');
+                    for (char c : name) { if (c == '\'') this->write('\''); this->write(c); }
+                    this->write('\'');
+                } else {
+                    write_identifier(name);
+                }
+            }
+        }
+        this->write("))");
+        write_pivot_alias(unpivot->alias, unpivot->alias_columns, syn.needs_alias);
     }
 
     // ========================================================================
