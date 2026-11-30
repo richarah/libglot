@@ -6,9 +6,9 @@ Generic parser and transpiler framework using CRTP, with SQL parser implementati
 
 Parses SQL across 45 dialects (PostgreSQL, MySQL, SQL Server, BigQuery, Snowflake, Oracle, DuckDB, SQLite, Redshift, Athena, Presto, Trino, ClickHouse, Databricks, Hive, Spark, and 29 others) into a common AST. Generates SQL back out in any supported dialect. Built on a generic parser framework that can be extended to other languages.
 
-SQL parser supports SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, MERGE, and procedural SQL (IF/WHILE/FOR/procedures/functions/cursors/exceptions). 100 AST node types. JSON paths and operators (PostgreSQL ->, ->>, #>, #>>; MySQL and SQLite ->, JSON_EXTRACT; SQL Server and Oracle JSON_VALUE and JSON_QUERY; BigQuery; Snowflake colon paths) are read as keys and indexes and written in the target database's form, or raise a GenerateError. Oracle CONNECT BY is kept for Oracle and rewritten as a recursive query where that means the same; PIVOT, UNPIVOT and ASOF JOIN are written for the databases that have them. A statement is written with every part it says, or a GenerateError is raised. Dialect-specific transformations (LIMIT→TOP for SQL Server, ILIKE→LOWER+LIKE for MySQL).
+SQL parser supports SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, MERGE, and procedural SQL (IF/WHILE/FOR/procedures/functions/cursors/exceptions). 112 AST node kinds. JSON paths and operators (PostgreSQL ->, ->>, #>, #>>; MySQL and SQLite ->, JSON_EXTRACT; SQL Server and Oracle JSON_VALUE and JSON_QUERY; BigQuery; Snowflake colon paths) are read as keys and indexes and written in the target database's form, or raise a GenerateError. Oracle CONNECT BY is kept for Oracle and rewritten as a recursive query where that means the same; PIVOT, UNPIVOT and ASOF JOIN are written for the databases that have them. A statement is written with every part it says, or a GenerateError is raised. DDL is read and written in the target database's own syntax: CREATE TABLE (columns, types, constraints, identity and generated columns, table options), ALTER TABLE, DROP, TRUNCATE, CREATE INDEX, VIEW, SCHEMA and SEQUENCE, COMMENT ON, and savepoints. The common column types (INT, BIGINT, SMALLINT, TEXT, VARCHAR(n), BOOLEAN, DATE, TIMESTAMP, DOUBLE PRECISION, DECIMAL(p, s)) are translated between PostgreSQL, MySQL, SQL Server, Oracle, SQLite and BigQuery; every other type name passes through unchanged, and what exists in one database only (AUTO_INCREMENT, DISTKEY, ENGINE=) raises elsewhere. Procedural code (IF, loops, procedures) is written only when all of it was read; it is not translated between procedural languages. Dialect-specific transformations (LIMIT→TOP for SQL Server, ILIKE→LOWER+LIKE for MySQL).
 
-64 SQL test suites covering core SQL, procedural SQL, dialect transpilation, JSON operations and paths, GROUPING SETS, ROLLUP, CUBE, CONNECT BY, OUTPUT, PIVOT, ASOF JOIN, GRANT/REVOKE, CTEs, window functions, and joins.
+65 SQL test suites covering core SQL, procedural SQL, DDL, dialect transpilation, JSON operations and paths, GROUPING SETS, ROLLUP, CUBE, CONNECT BY, OUTPUT, PIVOT, ASOF JOIN, GRANT/REVOKE, CTEs, window functions, and joins.
 
 ## Building
 
@@ -20,7 +20,7 @@ cmake --build build
 ctest --test-dir build
 ```
 
-Requires C++20 or later.
+Requires a compiler with C++26 support (`-std=c++2c`, GCC 14 or later).
 
 ## Usage
 
@@ -47,7 +47,7 @@ libsqlglot/     Tokenizer (git submodule: github.com/richarah/libsqlglot)
 
 ## Current status
 
-SQL parser handles standard SQL and procedural SQL. Dialect-specific transformations work for common cases (LIMIT/TOP, boolean literals, ILIKE polyfill). Optimizer not implemented. MIME parser defined but not complete.
+SQL parser handles standard SQL, DDL and procedural SQL. Dialect-specific transformations work for common cases (LIMIT/TOP, boolean literals, ILIKE polyfill). Text the parser does not read is kept, and generating the statement raises a GenerateError instead of leaving it out. Optimizer not implemented. MIME parser defined but not complete.
 
 ## License
 

@@ -312,6 +312,18 @@ public:
                 visit_drop_index_stmt(static_cast<DropIndexStmt*>(node));
                 break;
 
+            case SQLNodeKind::CREATE_SEQUENCE_STMT:
+                visit_create_sequence_stmt(static_cast<CreateSequenceStmt*>(node));
+                break;
+
+            case SQLNodeKind::DROP_SEQUENCE_STMT:
+                visit_drop_sequence_stmt(static_cast<DropSequenceStmt*>(node));
+                break;
+
+            case SQLNodeKind::COMMENT_STMT:
+                visit_comment_stmt(static_cast<CommentStmt*>(node));
+                break;
+
             case SQLNodeKind::DROP_SCHEMA_STMT:
                 visit_drop_schema_stmt(static_cast<DropSchemaStmt*>(node));
                 break;
@@ -870,6 +882,10 @@ private:
     }
 
     void visit_table_ref(TableRef* tbl) {
+        if (tbl->only) {
+            if (!is_postgres_family(this->dialect())) unsupported("ONLY before a table name");
+            this->write("ONLY ");
+        }
         if (!tbl->database.empty()) {
             write_identifier(tbl->database);
             this->write('.');
@@ -880,9 +896,28 @@ private:
         }
         write_identifier(tbl->table);
 
+        if (tbl->system_time) {
+            if (this->dialect() != SQLDialect::SQLServer && this->dialect() != SQLDialect::BigQuery) unsupported("FOR SYSTEM_TIME AS OF");
+            // SQL Server writes it before the alias, BigQuery after
+            if (this->dialect() == SQLDialect::SQLServer) {
+                this->write(" FOR SYSTEM_TIME AS OF ");
+                visit(tbl->system_time);
+            }
+        }
+
         // Output alias if present
         if (!tbl->alias.empty()) {
             write_table_alias(tbl->alias);
+        }
+        if (tbl->system_time && this->dialect() == SQLDialect::BigQuery) {
+            this->write(" FOR SYSTEM_TIME AS OF ");
+            visit(tbl->system_time);
+        }
+        if (!tbl->hints.empty()) {
+            if (this->dialect() != SQLDialect::SQLServer) unsupported("table hints WITH (" + std::string(tbl->hints) + ")");
+            this->write(" WITH (");
+            this->write(tbl->hints);
+            this->write(')');
         }
     }
 
@@ -2813,167 +2848,1436 @@ private:
         }
     }
 
-    void visit_truncate_stmt(TruncateStmt* stmt) {
-        this->write("TRUNCATE TABLE");
-        this->space();
-        visit(stmt->table);
-    }
-
     // ========================================================================
     // DDL Statement Visitors
     // ========================================================================
 
-    void visit_create_table_stmt(CreateTableStmt* stmt) {
-        if (!stmt->as_select && stmt->columns.empty()) unsupported("CREATE TABLE with column definitions (column definitions are not supported yet)");
-        if (stmt->or_replace && !supports_create_or_replace_table(this->dialect())) unsupported("CREATE OR REPLACE TABLE");
-        if (stmt->global_temporary && this->dialect() != SQLDialect::Oracle && !is_postgres_family(this->dialect())) {
-            unsupported("GLOBAL TEMPORARY table");
-        }
-        this->write("CREATE");
-        this->space();
-        if (stmt->or_replace) this->write("OR REPLACE ");
-        if (stmt->global_temporary) this->write("GLOBAL ");
-
-        if (stmt->temporary) {
-            this->write("TEMPORARY");
-            this->space();
-        }
-
-        this->write("TABLE");
-
-        if (stmt->if_not_exists) {
-            this->space();
-            this->write("IF NOT EXISTS");
-        }
-
-        this->space();
-        visit(stmt->table);
-
-        // AS SELECT clause?
-        if (stmt->as_select) {
-            this->space();
-            this->write("AS");
-            this->space();
-            visit(stmt->as_select);
-        }
-        // Column definitions are a later phase: until they are read, the statement is not written
+    [[nodiscard]] static std::string ddl_upper(std::string_view s) {
+        std::string r(s);
+        for (auto& c : r) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return r;
     }
 
-    void visit_create_view_stmt(CreateViewStmt* stmt) {
-        this->write("CREATE");
+    [[nodiscard]] TypeGroup target_group() const { return type_group(this->dialect()); }
+    [[nodiscard]] bool from_same_family(SQLDialect source) const { return same_ddl_family(source, this->dialect()); }
 
-        if (stmt->or_replace) {
-            this->space();
-            this->write("OR REPLACE");
-        }
-
-        this->space();
-        this->write("VIEW");
-
-        if (stmt->if_not_exists) {
-            this->space();
-            this->write("IF NOT EXISTS");
-        }
-
-        this->space();
-        write_identifier(stmt->name);
-
-        this->space();
-        this->write("AS");
-        this->space();
-        visit(stmt->query);
+    void write_table_names(const std::vector<TableRef*>& names) {
+        this->write_list(names, [this](TableRef* t) { visit(t); });
     }
 
-    void visit_create_index_stmt(CreateIndexStmt* stmt) {
-        this->write("CREATE");
-
-        if (stmt->unique) {
-            this->space();
-            this->write("UNIQUE");
-        }
-
-        this->space();
-        this->write("INDEX");
-
-        if (stmt->if_not_exists) {
-            this->space();
-            this->write("IF NOT EXISTS");
-        }
-
-        this->space();
-        write_identifier(stmt->index_name);
-        this->space();
-        this->write("ON");
+    void visit_truncate_stmt(TruncateStmt* stmt) {
+        const auto d = this->dialect();
+        if (!supports_truncate(d)) unsupported("TRUNCATE");
+        const bool pg = is_postgres_family(d);
+        if (!stmt->more_tables.empty() && !pg) unsupported("TRUNCATE of several tables");
+        if (stmt->identity != 0 && !pg) unsupported("TRUNCATE ... RESTART IDENTITY or CONTINUE IDENTITY");
+        if ((stmt->cascade || stmt->restrict_) && !pg) unsupported("TRUNCATE ... CASCADE or RESTRICT");
+        this->write("TRUNCATE TABLE");
         this->space();
         visit(stmt->table);
-        this->space();
+        for (auto* t : stmt->more_tables) {
+            this->write(", ");
+            visit(t);
+        }
+        if (stmt->identity == 1) this->write(" RESTART IDENTITY");
+        if (stmt->identity == 2) this->write(" CONTINUE IDENTITY");
+        if (stmt->cascade) this->write(" CASCADE");
+        if (stmt->restrict_) this->write(" RESTRICT");
+    }
+
+    // ------------------------------------------------------------------------
+    // Types
+    // ------------------------------------------------------------------------
+
+    /// The common types that are translated between databases
+    struct CommonType {
+        enum class K { INT, BIGINT, SMALLINT, TEXT, VARCHAR, BOOLEAN, DATE, TS, TSTZ, DOUBLE, DECIMAL };
+        K kind = K::INT;
+        std::string p;
+        std::string s;
+        bool has_p = false;
+        bool has_s = false;
+    };
+
+    /// The number in a length such as 10 or 10 CHAR. Empty when it is something else.
+    [[nodiscard]] static std::string type_number(std::string_view arg) {
+        size_t i = 0;
+        while (i < arg.size() && arg[i] >= '0' && arg[i] <= '9') ++i;
+        if (i == 0) return {};
+        std::string rest = ddl_upper(arg.substr(i));
+        while (!rest.empty() && rest.front() == ' ') rest.erase(rest.begin());
+        if (rest.empty() || rest == "CHAR") return std::string(arg.substr(0, i));
+        return {};
+    }
+
+    /// The type as one of the common types, as its own database reads it. Empty when it is not one of them.
+    [[nodiscard]] std::optional<CommonType> common_type(const TypeSpec& t) const {
+        using K = CommonType::K;
+        const TypeGroup g = type_group(t.source);
+        if (t.has_angle || !t.array_suffix.empty()) return std::nullopt;
+        std::string w;
+        for (auto word : t.words) {
+            if (!w.empty()) w += ' ';
+            w += ddl_upper(word);
+        }
+        const size_t n = t.args.size();
+        const std::string arg0 = n > 0 ? std::string(t.args[0]) : std::string();
+        CommonType c;
+        auto done = [&](K k) {
+            c.kind = k;
+            return std::optional<CommonType>(c);
+        };
+
+        const bool i32 = w == "INT" || w == "INTEGER" || w == "INT4";
+        const bool i64 = w == "BIGINT" || w == "INT8";
+        const bool i16 = w == "SMALLINT" || w == "INT2";
+        const bool bq_int = g == TypeGroup::BigQuery && (w == "INT64" || w == "TINYINT" || w == "BYTEINT");
+        if (i32 || i64 || i16 || bq_int) {
+            if (n > 0 || t.is_unsigned || t.zerofill) unsupported("integer type with a display width or UNSIGNED");
+            if (g == TypeGroup::BigQuery || g == TypeGroup::SQLite) return done(K::BIGINT);
+            if (g == TypeGroup::Oracle) {
+                if (i64) return std::nullopt;
+                c.has_p = true;
+                c.p = "38";
+                return done(K::DECIMAL);  // INTEGER is NUMBER(38) in Oracle
+            }
+            return done(i32 ? K::INT : i64 ? K::BIGINT : K::SMALLINT);
+        }
+        if (w == "TEXT" || (g == TypeGroup::Oracle && w == "CLOB") || (g == TypeGroup::MySQL && w == "LONGTEXT") ||
+            (g == TypeGroup::BigQuery && w == "STRING" && n == 0) ||
+            (g == TypeGroup::SQLServer && (w == "VARCHAR" || w == "NVARCHAR") && n == 1 && ddl_upper(arg0) == "MAX") ||
+            (g == TypeGroup::Postgres && (w == "VARCHAR" || w == "CHARACTER VARYING") && n == 0)) {
+            return done(K::TEXT);
+        }
+        const bool varchar_name = w == "VARCHAR" || w == "CHARACTER VARYING" || (g == TypeGroup::Oracle && (w == "VARCHAR2" || w == "NVARCHAR2")) ||
+                                  (g == TypeGroup::SQLServer && w == "NVARCHAR") || (g == TypeGroup::BigQuery && w == "STRING");
+        if (varchar_name && n == 1) {
+            std::string len = type_number(arg0);
+            if (len.empty()) {
+                if (ddl_upper(arg0).find("BYTE") != std::string::npos) unsupported("length in bytes");
+                return std::nullopt;
+            }
+            c.has_p = true;
+            c.p = len;
+            return done(K::VARCHAR);
+        }
+        if ((w == "BOOLEAN" || w == "BOOL") && n == 0) return done(K::BOOLEAN);
+        if (w == "DATE" && n == 0) {
+            if (g == TypeGroup::Oracle) {  // an Oracle DATE has a time of day
+                c.has_p = true;
+                c.p = "0";
+                return done(K::TS);
+            }
+            return done(K::DATE);
+        }
+        if (w == "TIMESTAMP" || w == "TIMESTAMPTZ" || w == "DATETIME" || w == "DATETIME2" || w == "DATETIMEOFFSET") {
+            if (n > 1) return std::nullopt;
+            if (n == 1) {
+                std::string p = type_number(arg0);
+                if (p.empty()) return std::nullopt;
+                c.has_p = true;
+                c.p = p;
+            }
+            const bool tz = t.time_zone == 1 || t.time_zone == 3 || w == "TIMESTAMPTZ" || w == "DATETIMEOFFSET";
+            switch (g) {
+                case TypeGroup::Postgres:
+                    if (w != "TIMESTAMP" && w != "TIMESTAMPTZ") return std::nullopt;
+                    return done(tz ? K::TSTZ : K::TS);
+                case TypeGroup::Oracle:
+                    if (w != "TIMESTAMP") return std::nullopt;
+                    return done(tz ? K::TSTZ : K::TS);
+                case TypeGroup::MySQL:
+                    if (t.time_zone != 0) return std::nullopt;
+                    if (w == "DATETIME") return done(K::TS);
+                    if (w == "TIMESTAMP") return done(K::TSTZ);
+                    return std::nullopt;
+                case TypeGroup::SQLServer:
+                    if (w == "DATETIME2") return done(K::TS);
+                    if (w == "DATETIMEOFFSET") return done(K::TSTZ);
+                    if (w == "TIMESTAMP") unsupported("TIMESTAMP (a row version in SQL Server)");
+                    return std::nullopt;
+                case TypeGroup::SQLite:
+                    if (t.time_zone != 0) return std::nullopt;
+                    return done(K::TS);
+                case TypeGroup::BigQuery:
+                    if (w == "DATETIME") return done(K::TS);
+                    if (w == "TIMESTAMP") return done(K::TSTZ);
+                    return std::nullopt;
+                default:
+                    return std::nullopt;
+            }
+        }
+        if (n == 0 || (g == TypeGroup::SQLServer && w == "FLOAT" && n == 1 && arg0 == "53")) {
+            bool dbl = false;
+            switch (g) {
+                case TypeGroup::Postgres: dbl = w == "DOUBLE PRECISION" || w == "FLOAT8" || w == "FLOAT"; break;
+                case TypeGroup::MySQL: dbl = w == "DOUBLE" || w == "DOUBLE PRECISION"; break;
+                case TypeGroup::SQLServer: dbl = w == "FLOAT" || w == "DOUBLE PRECISION"; break;
+                case TypeGroup::Oracle: dbl = w == "BINARY_DOUBLE"; break;
+                case TypeGroup::SQLite: dbl = w == "DOUBLE" || w == "DOUBLE PRECISION" || w == "REAL" || w == "FLOAT8"; break;
+                case TypeGroup::BigQuery: dbl = w == "FLOAT64"; break;
+                default: break;
+            }
+            if (dbl) return done(K::DOUBLE);
+        }
+        if (w == "DECIMAL" || w == "NUMERIC" || w == "DEC" || (g == TypeGroup::Oracle && w == "NUMBER")) {
+            if (n == 0) {
+                if (g == TypeGroup::BigQuery) {  // NUMERIC is NUMERIC(38, 9) in BigQuery
+                    c.has_p = c.has_s = true;
+                    c.p = "38";
+                    c.s = "9";
+                    return done(K::DECIMAL);
+                }
+                unsupported("DECIMAL without a precision (the default differs between databases)");
+            }
+            if (n > 2) return std::nullopt;
+            std::string p = type_number(arg0);
+            if (p.empty() || arg0 != p) return std::nullopt;
+            c.has_p = true;
+            c.p = p;
+            if (n == 2) {
+                std::string s = std::string(t.args[1]);
+                if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos) return std::nullopt;
+                c.has_s = true;
+                c.s = s;
+            }
+            return done(K::DECIMAL);
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] static int type_int(const std::string& s) { return s.empty() ? 0 : std::atoi(s.c_str()); }
+
+    /// A common type in the target database
+    void write_common_type(const CommonType& c) {
+        using K = CommonType::K;
+        const SQLDialect d = this->dialect();
+        const TypeGroup g = type_group(d);
+        auto with_p = [&](const char* name, int max_p, const char* what) {
+            if (c.has_p && type_int(c.p) > max_p) unsupported(what);
+            this->write(name);
+            if (c.has_p) {
+                this->write('(');
+                this->write(c.p);
+                this->write(')');
+            }
+        };
+        switch (c.kind) {
+            case K::INT:
+                this->write(g == TypeGroup::Oracle ? "NUMBER(10)" : g == TypeGroup::BigQuery ? "INT64" : "INT");
+                break;
+            case K::BIGINT:
+                this->write(g == TypeGroup::Oracle ? "NUMBER(19)" : g == TypeGroup::BigQuery ? "INT64" : "BIGINT");
+                break;
+            case K::SMALLINT:
+                this->write(g == TypeGroup::Oracle ? "NUMBER(5)" : g == TypeGroup::BigQuery ? "INT64" : "SMALLINT");
+                break;
+            case K::TEXT:
+                switch (g) {
+                    case TypeGroup::MySQL: this->write("LONGTEXT"); break;
+                    case TypeGroup::SQLServer: this->write("VARCHAR(MAX)"); break;
+                    case TypeGroup::Oracle: this->write("CLOB"); break;
+                    case TypeGroup::BigQuery: this->write("STRING"); break;
+                    default: this->write("TEXT"); break;
+                }
+                break;
+            case K::VARCHAR: {
+                const int n = type_int(c.p);
+                switch (g) {
+                    case TypeGroup::MySQL:
+                        if (n > 65535) unsupported("VARCHAR longer than 65535");
+                        with_p("VARCHAR", 65535, "VARCHAR length");
+                        break;
+                    case TypeGroup::SQLServer:
+                        if (n > 8000) unsupported("VARCHAR longer than 8000");
+                        with_p("VARCHAR", 8000, "VARCHAR length");
+                        break;
+                    case TypeGroup::Oracle:
+                        if (n > 4000) unsupported("VARCHAR2 longer than 4000");
+                        with_p("VARCHAR2", 4000, "VARCHAR2 length");
+                        break;
+                    case TypeGroup::BigQuery: with_p("STRING", 1 << 30, "STRING length"); break;
+                    default: with_p("VARCHAR", 1 << 30, "VARCHAR length"); break;
+                }
+                break;
+            }
+            case K::BOOLEAN:
+                if (g == TypeGroup::SQLServer) this->write("BIT");
+                else if (g == TypeGroup::Oracle) unsupported("BOOLEAN column (before Oracle 23c)");
+                else this->write("BOOLEAN");
+                break;
+            case K::DATE:
+                this->write("DATE");
+                break;
+            case K::TS: {
+                switch (g) {
+                    case TypeGroup::MySQL: with_p("DATETIME", 6, "DATETIME precision"); break;
+                    case TypeGroup::SQLServer: with_p("DATETIME2", 7, "DATETIME2 precision"); break;
+                    case TypeGroup::Oracle: with_p("TIMESTAMP", 9, "TIMESTAMP precision"); break;
+                    case TypeGroup::BigQuery:
+                        if (c.has_p && c.p != "6" && c.p != "0") unsupported("DATETIME with a precision");
+                        this->write("DATETIME");
+                        break;
+                    default: with_p("TIMESTAMP", 6, "TIMESTAMP precision"); break;
+                }
+                break;
+            }
+            case K::TSTZ:
+                switch (g) {
+                    case TypeGroup::SQLServer: with_p("DATETIMEOFFSET", 7, "DATETIMEOFFSET precision"); break;
+                    case TypeGroup::BigQuery:
+                        if (c.has_p && c.p != "6") unsupported("TIMESTAMP with a precision");
+                        this->write("TIMESTAMP");
+                        break;
+                    case TypeGroup::Oracle: with_p("TIMESTAMP", 9, "TIMESTAMP precision"); this->write(" WITH TIME ZONE"); break;
+                    case TypeGroup::Postgres: with_p("TIMESTAMP", 6, "TIMESTAMP precision"); this->write(" WITH TIME ZONE"); break;
+                    default: unsupported("TIMESTAMP WITH TIME ZONE");
+                }
+                break;
+            case K::DOUBLE:
+                switch (g) {
+                    case TypeGroup::MySQL: this->write("DOUBLE"); break;
+                    case TypeGroup::SQLServer: this->write("FLOAT(53)"); break;
+                    case TypeGroup::Oracle: this->write("BINARY_DOUBLE"); break;
+                    case TypeGroup::SQLite: this->write("REAL"); break;
+                    case TypeGroup::BigQuery: this->write("FLOAT64"); break;
+                    default: this->write("DOUBLE PRECISION"); break;
+                }
+                break;
+            case K::DECIMAL: {
+                const int p = type_int(c.p);
+                const int s = type_int(c.s);
+                const char* name = "DECIMAL";
+                switch (g) {
+                    case TypeGroup::MySQL:
+                        if (p > 65 || s > 30) unsupported("DECIMAL with this precision");
+                        break;
+                    case TypeGroup::SQLServer:
+                        if (p > 38) unsupported("DECIMAL with a precision over 38");
+                        break;
+                    case TypeGroup::Oracle:
+                        if (p > 38) unsupported("NUMBER with a precision over 38");
+                        name = "NUMBER";
+                        break;
+                    case TypeGroup::BigQuery:
+                        if (s > 9 || p - s > 29) unsupported("NUMERIC with this precision");
+                        name = "NUMERIC";
+                        break;
+                    default:
+                        break;
+                }
+                this->write(name);
+                this->write('(');
+                this->write(c.p);
+                if (c.has_s) {
+                    this->write(", ");
+                    this->write(c.s);
+                }
+                this->write(')');
+                break;
+            }
+        }
+        (void)d;
+    }
+
+    void write_type_word(std::string_view w) {
+        static constexpr std::string_view known[] = {"INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "MEDIUMINT", "TEXT",
+            "VARCHAR", "VARCHAR2", "NVARCHAR", "NVARCHAR2", "CHAR", "NCHAR", "CHARACTER", "VARYING", "BOOLEAN", "BOOL",
+            "DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "DATETIME", "DATETIME2", "DOUBLE", "PRECISION", "FLOAT", "REAL",
+            "DECIMAL", "NUMERIC", "NUMBER", "DEC", "CLOB", "BLOB", "BYTEA", "BINARY", "VARBINARY", "JSON", "JSONB", "UUID",
+            "BIT", "MONEY", "SERIAL", "BIGSERIAL", "SMALLSERIAL", "INT64", "FLOAT64", "STRING", "BYTES", "NATIONAL",
+            "INTERVAL", "XML", "LONGTEXT", "MEDIUMTEXT", "TINYTEXT", "ENUM", "ARRAY", "STRUCT", "GEOGRAPHY",
+            "DATETIMEOFFSET", "SMALLDATETIME", "BINARY_DOUBLE", "BINARY_FLOAT", "INT4", "INT8", "INT2", "FLOAT4", "FLOAT8"};
+        if (w.find('.') != std::string_view::npos) {
+            this->write(w);
+            return;
+        }
+        if (!w.empty() && (w.front() == '"' || w.front() == '`' || w.front() == '[')) {
+            write_identifier(w);
+            return;
+        }
+        const std::string u = ddl_upper(w);
+        for (auto k : known) {
+            if (u == k) {
+                this->write(u);
+                return;
+            }
+        }
+        this->write(w);
+    }
+
+    /// The type of a column in the target database: the common types are translated, every other name is kept
+    void write_type(const TypeSpec& t) {
+        const SQLDialect d = this->dialect();
+        if ((t.is_unsigned || t.zerofill) && target_group() != TypeGroup::MySQL) unsupported("UNSIGNED and ZEROFILL");
+        if (!t.array_suffix.empty() && !supports_array_suffix(d)) unsupported("array type written with []");
+        if (t.has_angle && !supports_angle_types(d)) unsupported("array or struct type written with <>");
+        if (!t.words.empty()) {
+            const std::string first = ddl_upper(t.words[0]);
+            if ((first == "SERIAL" || first == "BIGSERIAL" || first == "SMALLSERIAL" || first == "SERIAL4" ||
+                 first == "SERIAL8" || first == "SERIAL2") && !from_same_family(t.source)) {
+                unsupported("SERIAL types");
+            }
+        }
+        const TypeGroup sg = type_group(t.source);
+        const TypeGroup tg = target_group();
+        bool written = false;
+        if (sg != tg && sg != TypeGroup::Generic && tg != TypeGroup::Generic) {
+            if (auto c = common_type(t)) {
+                write_common_type(*c);
+                written = true;
+            } else if (t.time_zone != 0 && tg != TypeGroup::Postgres && tg != TypeGroup::Oracle) {
+                unsupported("TIME ZONE in a type");
+            }
+        }
+        if (!written) {
+            for (size_t i = 0; i < t.words.size(); ++i) {
+                if (i) this->space();
+                write_type_word(t.words[i]);
+            }
+            if (t.has_angle) {
+                this->write('<');
+                this->write(t.angle_args);
+                this->write('>');
+            }
+            if (!t.args.empty()) {
+                this->write('(');
+                for (size_t i = 0; i < t.args.size(); ++i) {
+                    if (i) this->write(", ");
+                    this->write(t.args[i]);
+                }
+                this->write(')');
+            }
+            if (t.time_zone == 1) this->write(" WITH TIME ZONE");
+            if (t.time_zone == 2) this->write(" WITHOUT TIME ZONE");
+            if (t.time_zone == 3) {
+                if (tg != TypeGroup::Oracle && sg != tg) unsupported("WITH LOCAL TIME ZONE");
+                this->write(" WITH LOCAL TIME ZONE");
+            }
+            this->write(t.array_suffix);
+        }
+        if (t.is_unsigned) this->write(" UNSIGNED");
+        if (t.zerofill) this->write(" ZEROFILL");
+        write_type_collation(t);
+    }
+
+    /// CHARACTER SET and COLLATE name things that differ between databases
+    void write_type_collation(const TypeSpec& t) {
+        if (!t.character_set.empty()) {
+            if (!from_same_family(t.source)) unsupported("CHARACTER SET (character sets differ between databases)");
+            this->write(" CHARACTER SET ");
+            this->write(t.character_set);
+        }
+        if (!t.collate.empty()) {
+            if (!from_same_family(t.source)) unsupported("COLLATE (collations differ between databases)");
+            this->write(" COLLATE ");
+            this->write(t.collate);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Columns and constraints
+    // ------------------------------------------------------------------------
+
+    /// DEFAULT value. MySQL and SQLite want parentheses around anything but a literal or the current time.
+    void write_default_expr(SQLNode* e) {
+        const TypeGroup g = target_group();
+        bool wrap = false;
+        if (g == TypeGroup::MySQL || g == TypeGroup::SQLite) {
+            wrap = true;
+            if (e->type == SQLNodeKind::LITERAL) wrap = false;
+            else if (e->type == SQLNodeKind::UNARY_OP) {
+                auto* u = static_cast<UnaryOp*>(e);
+                wrap = !(u->operand && u->operand->type == SQLNodeKind::LITERAL && (u->op == TK::MINUS || u->op == TK::PLUS));
+            } else if (e->type == SQLNodeKind::FUNCTION_CALL && g == TypeGroup::MySQL) {
+                const std::string name = ddl_upper(static_cast<FunctionCall*>(e)->name);
+                wrap = !(name == "NOW" || name == "CURRENT_TIMESTAMP" || name == "LOCALTIMESTAMP" || name == "LOCALTIME");
+            }
+        }
+        if (wrap) this->write('(');
+        visit(e);
+        if (wrap) this->write(')');
+    }
+
+    void write_sequence_options(const std::vector<SeqOption>& options) {
+        using K = SeqOption::Kind;
+        const SQLDialect d = this->dialect();
+        const bool oracle = d == SQLDialect::Oracle;
+        const bool snowflake = d == SQLDialect::Snowflake;
+        bool first = true;
+        auto sep = [&]() {
+            if (!first) this->space();
+            first = false;
+        };
+        for (const auto& o : options) {
+            if (snowflake && o.kind != K::START && o.kind != K::INCREMENT && o.kind != K::ORDER && o.kind != K::NO_ORDER) {
+                unsupported("sequence option " + std::string(o.value));
+            }
+            sep();
+            switch (o.kind) {
+                case K::START: this->write("START WITH "); this->write(o.value); break;
+                case K::INCREMENT: this->write("INCREMENT BY "); this->write(o.value); break;
+                case K::MINVALUE: this->write("MINVALUE "); this->write(o.value); break;
+                case K::MAXVALUE: this->write("MAXVALUE "); this->write(o.value); break;
+                case K::NO_MINVALUE: this->write(oracle ? "NOMINVALUE" : "NO MINVALUE"); break;
+                case K::NO_MAXVALUE: this->write(oracle ? "NOMAXVALUE" : "NO MAXVALUE"); break;
+                case K::CACHE: this->write("CACHE "); this->write(o.value); break;
+                case K::NO_CACHE: this->write(oracle ? "NOCACHE" : "NO CACHE"); break;
+                case K::CYCLE: this->write("CYCLE"); break;
+                case K::NO_CYCLE: this->write(oracle ? "NOCYCLE" : "NO CYCLE"); break;
+                case K::ORDER:
+                    if (!(oracle || snowflake || d == SQLDialect::DB2)) unsupported("ORDER for a sequence");
+                    this->write("ORDER");
+                    break;
+                case K::NO_ORDER:
+                    if (!(oracle || snowflake || d == SQLDialect::DB2)) unsupported("NOORDER for a sequence");
+                    this->write(oracle || snowflake ? "NOORDER" : "NO ORDER");
+                    break;
+                case K::AS_TYPE:
+                    if (oracle || snowflake) unsupported("AS type for a sequence");
+                    this->write("AS ");
+                    this->write(o.value);
+                    break;
+            }
+        }
+    }
+
+    /// ON DELETE and ON UPDATE of a foreign key
+    void write_fk_actions(std::string_view on_delete, std::string_view on_update) {
+        const SQLDialect d = this->dialect();
+        const TypeGroup g = target_group();
+        auto check = [&](std::string_view a) {
+            if (a.empty()) return;
+            if (g == TypeGroup::MySQL && a == "SET DEFAULT") unsupported("ON DELETE/UPDATE SET DEFAULT (InnoDB rejects it)");
+            if (g == TypeGroup::SQLServer && a == "RESTRICT") unsupported("ON DELETE/UPDATE RESTRICT");
+            if (g == TypeGroup::Oracle && a != "CASCADE" && a != "SET NULL" && a != "NO ACTION") unsupported("ON DELETE " + std::string(a));
+        };
+        check(on_delete);
+        check(on_update);
+        if (g == TypeGroup::Oracle && !on_update.empty()) unsupported("ON UPDATE for a foreign key");
+        if (!on_delete.empty() && !(g == TypeGroup::Oracle && on_delete == "NO ACTION")) {
+            this->write(" ON DELETE ");
+            this->write(on_delete);
+        }
+        if (!on_update.empty()) {
+            this->write(" ON UPDATE ");
+            this->write(on_update);
+        }
+        (void)d;
+    }
+
+    void write_references(TableRef* table, const std::vector<std::string_view>& columns, std::string_view on_delete,
+                          std::string_view on_update) {
+        this->write("REFERENCES ");
+        visit(table);
+        if (!columns.empty()) {
+            this->write(" (");
+            this->write_list(columns, [this](std::string_view c) { write_identifier(c); });
+            this->write(')');
+        }
+        write_fk_actions(on_delete, on_update);
+    }
+
+    void write_column_constraint(const ColumnConstraint& c, const TypeSpec& type) {
+        using K = ColumnConstraint::Kind;
+        const SQLDialect d = this->dialect();
+        const TypeGroup g = target_group();
+        if (g == TypeGroup::BigQuery && (c.kind == K::PRIMARY_KEY || c.kind == K::UNIQUE || c.kind == K::REFERENCES ||
+                                         c.kind == K::CHECK || c.kind == K::NULL_)) {
+            unsupported("column constraints other than NOT NULL and DEFAULT");
+        }
+        if (!c.name.empty()) {
+            const bool key_like = c.kind == K::PRIMARY_KEY || c.kind == K::UNIQUE || c.kind == K::REFERENCES || c.kind == K::CHECK;
+            const bool plain = c.kind == K::NOT_NULL || c.kind == K::NULL_ || c.kind == K::DEFAULT;
+            if (!key_like && !(plain && (g == TypeGroup::Postgres || g == TypeGroup::SQLite))) {
+                unsupported("a name for this column constraint");
+            }
+            this->write("CONSTRAINT ");
+            write_identifier(c.name);
+            this->space();
+        }
+        switch (c.kind) {
+            case K::NOT_NULL: this->write("NOT NULL"); break;
+            case K::NULL_: this->write("NULL"); break;
+            case K::DEFAULT:
+                this->write("DEFAULT ");
+                write_default_expr(c.expr);
+                break;
+            case K::PRIMARY_KEY: this->write("PRIMARY KEY"); break;
+            case K::UNIQUE: this->write("UNIQUE"); break;
+            case K::REFERENCES:
+                write_references(c.ref_table, c.ref_columns, c.on_delete, c.on_update);
+                break;
+            case K::CHECK:
+                this->write("CHECK (");
+                visit(c.expr);
+                this->write(')');
+                break;
+            case K::GENERATED_EXPR: {
+                const auto syn = generated_column_syntax(d);
+                if (!syn.supported) unsupported("generated columns");
+                int mode = c.stored;
+                if (mode == 0 && !from_same_family(type.source)) mode = 2;  // every database that has them defaults to VIRTUAL
+                if (mode == 1 && !syn.stored) unsupported("STORED generated columns");
+                if (mode == 2 && !syn.virtual_) unsupported("VIRTUAL generated columns");
+                this->write("GENERATED ALWAYS AS (");
+                visit(c.expr);
+                this->write(')');
+                if (mode == 1) this->write(" STORED");
+                if (mode == 2) this->write(" VIRTUAL");
+                break;
+            }
+            case K::IDENTITY: {
+                if (!supports_generated_identity(d)) unsupported("GENERATED AS IDENTITY");
+                if (c.on_null && d != SQLDialect::Oracle) unsupported("GENERATED BY DEFAULT ON NULL");
+                this->write(c.always ? "GENERATED ALWAYS AS IDENTITY" : c.on_null ? "GENERATED BY DEFAULT ON NULL AS IDENTITY" : "GENERATED BY DEFAULT AS IDENTITY");
+                if (!c.seq_options.empty()) {
+                    for (const auto& o : c.seq_options) {
+                        if (o.kind == SeqOption::Kind::AS_TYPE) unsupported("AS type in an identity column");
+                    }
+                    this->write(" (");
+                    write_sequence_options(c.seq_options);
+                    this->write(')');
+                }
+                break;
+            }
+            case K::AUTO_INCREMENT:
+                if (g != TypeGroup::MySQL) unsupported("AUTO_INCREMENT");
+                this->write("AUTO_INCREMENT");
+                break;
+            case K::AUTOINCREMENT:
+                if (g != TypeGroup::SQLite) unsupported("AUTOINCREMENT");
+                this->write("AUTOINCREMENT");
+                break;
+            case K::COMMENT:
+                if (!supports_column_comment(d)) unsupported("COMMENT on a column");
+                this->write("COMMENT ");
+                visit(c.expr);
+                break;
+            case K::ON_UPDATE:
+                if (g != TypeGroup::MySQL) unsupported("ON UPDATE for a column");
+                this->write("ON UPDATE ");
+                visit(c.expr);
+                break;
+            case K::DISTKEY:
+                if (d != SQLDialect::Redshift) unsupported("DISTKEY");
+                this->write("DISTKEY");
+                break;
+            case K::SORTKEY:
+                if (d != SQLDialect::Redshift) unsupported("SORTKEY");
+                this->write("SORTKEY");
+                break;
+            case K::IDENTITY_FUNC:
+                if (g != TypeGroup::SQLServer) unsupported("IDENTITY(seed, increment)");
+                this->write("IDENTITY");
+                if (!c.seed.empty()) {
+                    this->write('(');
+                    this->write(c.seed);
+                    this->write(", ");
+                    this->write(c.increment);
+                    this->write(')');
+                }
+                break;
+        }
+    }
+
+    /// name type constraints. In MySQL an inline REFERENCES is ignored, so it is collected in `hoisted`
+    /// and written as a FOREIGN KEY of the table (or refused when there is nowhere to put it).
+    void write_column_def(ColumnDef* col, std::vector<TableConstraint*>* hoisted = nullptr, bool in_alter = false,
+                          bool modify = false) {
+        using K = ColumnConstraint::Kind;
+        write_identifier(col->name);
+        if (!col->type.empty()) {
+            this->space();
+            write_type(col->type);
+        } else {
+            write_type_collation(col->type);
+            if (target_group() != TypeGroup::SQLite && !(in_alter && modify && target_group() == TypeGroup::Oracle)) {
+                unsupported("a column without a type");
+            }
+        }
+        // Oracle wants DEFAULT right after the type
+        std::vector<const ColumnConstraint*> ordered;
+        for (const auto& c : col->constraints) if (target_group() == TypeGroup::Oracle && c.kind == K::DEFAULT) ordered.push_back(&c);
+        for (const auto& c : col->constraints) if (!(target_group() == TypeGroup::Oracle && c.kind == K::DEFAULT)) ordered.push_back(&c);
+        for (const auto* c : ordered) {
+            if (c->kind == K::REFERENCES && target_group() == TypeGroup::MySQL) {
+                if (!hoisted || in_alter) unsupported("a column REFERENCES here (MySQL ignores it)");
+                ddl_constraints_.emplace_back();
+                auto* tc = &ddl_constraints_.back();
+                tc->constraint_type = TableConstraint::Type::FOREIGN_KEY;
+                tc->name = c->name;
+                tc->columns = {col->name};
+                tc->ref_table = c->ref_table;
+                tc->ref_columns = c->ref_columns;
+                tc->on_delete_action = c->on_delete;
+                tc->on_update_action = c->on_update;
+                hoisted->push_back(tc);
+                continue;
+            }
+            if (in_alter && target_group() == TypeGroup::SQLite && (c->kind == K::PRIMARY_KEY || c->kind == K::UNIQUE)) {
+                unsupported("ADD COLUMN with PRIMARY KEY or UNIQUE");
+            }
+            this->space();
+            write_column_constraint(*c, col->type);
+        }
+    }
+
+    void write_column_names(const std::vector<std::string_view>& names) {
         this->write('(');
-        this->write_list(stmt->columns, [this](std::string_view col) {
-            write_identifier(col);
-        });
+        this->write_list(names, [this](std::string_view c) { write_identifier(c); });
         this->write(')');
     }
 
-    void visit_create_schema_stmt(CreateSchemaStmt* stmt) {
-        this->write("CREATE");
-        this->space();
-        this->write("SCHEMA");
+    void visit_column_def(ColumnDef* col) { write_column_def(col); }
 
-        if (stmt->if_not_exists) {
+    void visit_table_constraint(TableConstraint* constraint) {
+        const TypeGroup g = target_group();
+        if (g == TypeGroup::BigQuery) unsupported("table constraints (BigQuery does not enforce them)");
+        if (!constraint->name.empty()) {
+            this->write("CONSTRAINT ");
+            write_identifier(constraint->name);
             this->space();
-            this->write("IF NOT EXISTS");
+        }
+        switch (constraint->constraint_type) {
+            case TableConstraint::Type::PRIMARY_KEY:
+                this->write("PRIMARY KEY ");
+                write_column_names(constraint->columns);
+                break;
+            case TableConstraint::Type::FOREIGN_KEY:
+                this->write("FOREIGN KEY ");
+                write_column_names(constraint->columns);
+                this->space();
+                write_references(constraint->ref_table, constraint->ref_columns, constraint->on_delete_action,
+                                 constraint->on_update_action);
+                break;
+            case TableConstraint::Type::UNIQUE:
+                this->write("UNIQUE ");
+                write_column_names(constraint->columns);
+                break;
+            case TableConstraint::Type::CHECK:
+                this->write("CHECK (");
+                if (constraint->check_expr) visit(constraint->check_expr);
+                this->write(')');
+                break;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // CREATE TABLE
+    // ------------------------------------------------------------------------
+
+    void write_table_option(const TableOption& o, SQLDialect source) {
+        using K = TableOption::Kind;
+        const SQLDialect d = this->dialect();
+        const TypeGroup g = target_group();
+        switch (o.kind) {
+            case K::ENGINE:
+                if (g != TypeGroup::MySQL) unsupported("ENGINE=");
+                this->write("ENGINE=");
+                this->write(o.value);
+                break;
+            case K::CHARSET:
+                if (g != TypeGroup::MySQL) unsupported("CHARSET=");
+                if (o.has_default) this->write("DEFAULT ");
+                this->write(o.character_set_words ? "CHARACTER SET=" : "CHARSET=");
+                this->write(o.value);
+                break;
+            case K::COLLATE:
+                if (g != TypeGroup::MySQL) unsupported("COLLATE=");
+                if (o.has_default) this->write("DEFAULT ");
+                this->write("COLLATE=");
+                this->write(o.value);
+                break;
+            case K::COMMENT:
+                if (g != TypeGroup::MySQL && d != SQLDialect::Snowflake) unsupported("COMMENT= for a table");
+                this->write(g == TypeGroup::MySQL ? "COMMENT=" : "COMMENT = ");
+                visit(o.expr);
+                break;
+            case K::AUTO_INCREMENT:
+                if (g != TypeGroup::MySQL) unsupported("AUTO_INCREMENT=");
+                this->write("AUTO_INCREMENT=");
+                this->write(o.value);
+                break;
+            case K::ON_COMMIT:
+                if (!(g == TypeGroup::Postgres || d == SQLDialect::Oracle || d == SQLDialect::DB2 || d == SQLDialect::Teradata)) {
+                    unsupported("ON COMMIT");
+                }
+                if (o.value == "DROP" || o.value == "drop") {
+                    if (g != TypeGroup::Postgres) unsupported("ON COMMIT DROP");
+                }
+                this->write("ON COMMIT ");
+                this->write(ddl_upper(o.value));
+                break;
+            case K::PARTITION_BY:
+                if (!from_same_family(source)) unsupported("PARTITION BY (partitioning differs between databases)");
+                if (!o.value.empty()) {
+                    if (g != TypeGroup::Postgres && g != TypeGroup::MySQL) unsupported("PARTITION BY RANGE, LIST or HASH");
+                } else if (g != TypeGroup::BigQuery) {
+                    unsupported("PARTITION BY an expression");
+                }
+                this->write("PARTITION BY ");
+                if (!o.value.empty()) {
+                    this->write(ddl_upper(o.value));
+                    this->write(" (");
+                }
+                this->write_list(o.exprs, [this](SQLNode* e) { visit(e); });
+                if (!o.value.empty()) this->write(')');
+                break;
+            case K::CLUSTER_BY:
+                if (g != TypeGroup::BigQuery && d != SQLDialect::Snowflake) unsupported("CLUSTER BY");
+                this->write("CLUSTER BY ");
+                if (d == SQLDialect::Snowflake) this->write('(');
+                this->write_list(o.exprs, [this](SQLNode* e) { visit(e); });
+                if (d == SQLDialect::Snowflake) this->write(')');
+                break;
+            case K::WITH_PARAMS:
+            case K::OPTIONS: {
+                if (o.kind == K::WITH_PARAMS && g != TypeGroup::Postgres) unsupported("WITH (storage options)");
+                if (o.kind == K::OPTIONS && g != TypeGroup::BigQuery) unsupported("OPTIONS (...) for a table");
+                this->write(o.kind == K::WITH_PARAMS ? "WITH (" : "OPTIONS (");
+                bool first = true;
+                for (const auto& p : o.params) {
+                    if (!first) this->write(", ");
+                    first = false;
+                    this->write(p.first);
+                    this->write(" = ");
+                    visit(p.second);
+                }
+                this->write(')');
+                break;
+            }
+            case K::WITHOUT_ROWID:
+                if (g != TypeGroup::SQLite) unsupported("WITHOUT ROWID");
+                this->write("WITHOUT ROWID");
+                break;
+            case K::STRICT:
+                if (g != TypeGroup::SQLite) unsupported("STRICT");
+                this->write("STRICT");
+                break;
+            case K::DISTSTYLE:
+                if (d != SQLDialect::Redshift) unsupported("DISTSTYLE");
+                this->write("DISTSTYLE ");
+                this->write(ddl_upper(o.value));
+                break;
+            case K::DISTKEY:
+            case K::SORTKEY:
+                if (d != SQLDialect::Redshift) unsupported(o.kind == K::DISTKEY ? "DISTKEY" : "SORTKEY");
+                this->write(o.kind == K::DISTKEY ? "DISTKEY " : "SORTKEY ");
+                write_column_names(o.names);
+                break;
+        }
+    }
+
+    void visit_create_table_stmt(CreateTableStmt* stmt) {
+        using OK = TableOption::Kind;
+        const SQLDialect d = this->dialect();
+        const TypeGroup g = target_group();
+        if (stmt->or_replace && !supports_create_or_replace_table(d)) unsupported("CREATE OR REPLACE TABLE");
+        if (stmt->if_not_exists && !supports_create_if_not_exists(d)) unsupported("CREATE TABLE IF NOT EXISTS");
+        if (stmt->or_replace && stmt->if_not_exists) unsupported("CREATE OR REPLACE TABLE IF NOT EXISTS");
+        if (stmt->unlogged && g != TypeGroup::Postgres) unsupported("UNLOGGED tables");
+        if (stmt->global_temporary && d != SQLDialect::Oracle && !is_postgres_family(d)) unsupported("GLOBAL TEMPORARY table");
+
+        // SQL Server temporary tables are named #name
+        TableRef shown(stmt->table->database, stmt->table->schema, stmt->table->table);
+        bool temporary = stmt->temporary;
+        bool hash_name = !stmt->table->table.empty() && stmt->table->table[0] == '#';
+        if (hash_name && g != TypeGroup::SQLServer) {
+            if (stmt->table->table.size() > 1 && stmt->table->table[1] == '#') unsupported("global temporary table " + std::string(stmt->table->table));
+            shown.table = stmt->table->table.substr(1);
+            temporary = true;
+        }
+        if (temporary && g == TypeGroup::SQLServer && !hash_name) {
+            if (!stmt->table->database.empty() || !stmt->table->schema.empty()) unsupported("a qualified temporary table");
+            shown.table = this->arena_copy(std::string("#") + std::string(stmt->table->table));
+        }
+        if (temporary && d == SQLDialect::Oracle && !stmt->global_temporary) unsupported("TEMPORARY table (Oracle has GLOBAL TEMPORARY tables, which differ)");
+
+        this->write("CREATE");
+        if (stmt->or_replace) this->write(" OR REPLACE");
+        if (stmt->global_temporary) this->write(" GLOBAL");
+        if (temporary && g != TypeGroup::SQLServer) this->write(" TEMPORARY");
+        if (stmt->unlogged) this->write(" UNLOGGED");
+        this->write(" TABLE");
+        if (stmt->if_not_exists) this->write(" IF NOT EXISTS");
+        this->space();
+        visit(&shown);
+
+        if (stmt->like_table && !stmt->like_paren) {
+            if (!from_same_family(stmt->source)) unsupported("CREATE TABLE ... LIKE (the databases copy different things)");
+            if (g != TypeGroup::MySQL && g != TypeGroup::BigQuery && d != SQLDialect::Snowflake) unsupported("CREATE TABLE ... LIKE");
+            this->write(" LIKE ");
+            visit(stmt->like_table);
+        } else if (stmt->has_column_list || stmt->like_table) {
+            std::vector<TableConstraint*> hoisted;
+            bool names_only = stmt->as_select != nullptr;
+            for (auto* c : stmt->columns) names_only = names_only && c->type.empty() && c->constraints.empty();
+            this->write(" (");
+            bool first = true;
+            auto sep = [&]() {
+                if (!first) this->write(", ");
+                first = false;
+            };
+            if (stmt->like_table) {
+                if (!from_same_family(stmt->source) || !(g == TypeGroup::Postgres || g == TypeGroup::MySQL || d == SQLDialect::Redshift)) {
+                    unsupported("CREATE TABLE (LIKE ...) (the databases copy different things)");
+                }
+                if (g == TypeGroup::MySQL && !stmt->like_options.empty()) unsupported("INCLUDING and EXCLUDING in LIKE");
+                sep();
+                this->write("LIKE ");
+                visit(stmt->like_table);
+                for (const auto& o : stmt->like_options) {
+                    this->write(o.first ? " INCLUDING " : " EXCLUDING ");
+                    this->write(ddl_upper(o.second));
+                }
+            }
+            for (auto* c : stmt->columns) {
+                sep();
+                if (names_only) write_identifier(c->name);
+                else write_column_def(c, &hoisted);
+            }
+            for (auto* tc : stmt->constraints) {
+                sep();
+                visit_table_constraint(tc);
+            }
+            for (auto* tc : hoisted) {
+                sep();
+                visit_table_constraint(tc);
+            }
+            this->write(')');
         }
 
+        if (stmt->as_select) {
+            this->write(" AS ");
+            visit(stmt->as_select);
+        }
+
+        TableOption::Kind prev = OK::ENGINE;
+        bool has_prev = false;
+        for (const auto& o : stmt->options) {
+            const bool sqlite_opt = o.kind == OK::WITHOUT_ROWID || o.kind == OK::STRICT;
+            const bool prev_sqlite = has_prev && (prev == OK::WITHOUT_ROWID || prev == OK::STRICT);
+            if (sqlite_opt && prev_sqlite) this->write(", ");
+            else this->space();
+            write_table_option(o, stmt->source);
+            prev = o.kind;
+            has_prev = true;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // CREATE VIEW, INDEX, SCHEMA, SEQUENCE and COMMENT
+    // ------------------------------------------------------------------------
+
+    void visit_create_view_stmt(CreateViewStmt* stmt) {
+        const SQLDialect d = this->dialect();
+        const TypeGroup g = target_group();
+        if (stmt->projection) {
+            if (d != SQLDialect::Vertica) unsupported("CREATE PROJECTION");
+            if (!stmt->query) unsupported("CREATE REFLECTION");
+            this->write("CREATE PROJECTION ");
+            write_identifier(stmt->name);
+            this->write(" AS ");
+            visit(stmt->query);
+            return;
+        }
+        if (stmt->materialized && !supports_materialized_view(d)) unsupported("MATERIALIZED VIEW");
+        if (stmt->temporary && !supports_temporary_view(d)) unsupported("TEMPORARY VIEW");
+        if (stmt->if_not_exists && !supports_view_if_not_exists(d, stmt->materialized)) unsupported("CREATE VIEW IF NOT EXISTS");
+        const bool replace = stmt->or_replace || stmt->or_alter;
+        if (replace && stmt->if_not_exists) unsupported("CREATE OR REPLACE VIEW IF NOT EXISTS");
+        if (replace && g != TypeGroup::SQLServer && !supports_create_or_replace_view(d)) unsupported("CREATE OR REPLACE VIEW");
+        if (replace && stmt->materialized && d != SQLDialect::Snowflake && d != SQLDialect::Databricks) {
+            unsupported("CREATE OR REPLACE MATERIALIZED VIEW");
+        }
+        if (replace && g == TypeGroup::SQLServer && stmt->materialized) unsupported("MATERIALIZED VIEW");
+        this->write("CREATE");
+        if (replace) this->write(g == TypeGroup::SQLServer ? " OR ALTER" : " OR REPLACE");
+        if (stmt->temporary) this->write(" TEMPORARY");
+        if (stmt->materialized) this->write(" MATERIALIZED");
+        this->write(" VIEW");
+        if (stmt->if_not_exists) this->write(" IF NOT EXISTS");
         this->space();
-        write_identifier(stmt->name);
+        if (stmt->name_ref) visit(stmt->name_ref);
+        else write_identifier(stmt->name);
+        if (!stmt->columns.empty()) {
+            this->space();
+            write_column_names(stmt->columns);
+        }
+        this->write(" AS ");
+        visit(stmt->query);
+        if (stmt->check_option != 0) {
+            const bool full = g == TypeGroup::Postgres || g == TypeGroup::MySQL;
+            if (!full && stmt->check_option != 1) unsupported("WITH CASCADED or LOCAL CHECK OPTION");
+            if (!full && g != TypeGroup::SQLServer && g != TypeGroup::Oracle && d != SQLDialect::DB2) unsupported("WITH CHECK OPTION");
+            this->write(stmt->check_option == 2 ? " WITH CASCADED CHECK OPTION"
+                        : stmt->check_option == 3 ? " WITH LOCAL CHECK OPTION" : " WITH CHECK OPTION");
+        }
+    }
+
+    void visit_create_index_stmt(CreateIndexStmt* stmt) {
+        const SQLDialect d = this->dialect();
+        const TypeGroup g = target_group();
+        if (!supports_create_index(d)) unsupported("CREATE INDEX");
+        const bool pg = g == TypeGroup::Postgres;
+        if (!stmt->name && !pg) unsupported("CREATE INDEX without a name");
+        if (stmt->concurrently && !pg) unsupported("CREATE INDEX CONCURRENTLY");
+        if (stmt->if_not_exists && !supports_index_if_not_exists(d)) unsupported("CREATE INDEX IF NOT EXISTS");
+        if (!stmt->include.empty() && !pg && g != TypeGroup::SQLServer) unsupported("INCLUDE columns in an index");
+        if (stmt->where && !pg && g != TypeGroup::SQLite && g != TypeGroup::SQLServer) unsupported("a partial index (WHERE)");
+        if (!stmt->method.empty()) {
+            const bool btree = ddl_upper(stmt->method) == "BTREE";
+            if (!(pg || (g == TypeGroup::MySQL && (btree || from_same_family(stmt->source))))) unsupported("USING " + std::string(stmt->method));
+        }
+        this->write("CREATE");
+        if (stmt->unique) this->write(" UNIQUE");
+        this->write(" INDEX");
+        if (stmt->concurrently) this->write(" CONCURRENTLY");
+        if (stmt->if_not_exists) this->write(" IF NOT EXISTS");
+        if (stmt->name) {
+            this->space();
+            visit(stmt->name);
+        }
+        this->write(" ON ");
+        visit(stmt->table);
+        if (!stmt->method.empty() && pg) {
+            this->write(" USING ");
+            this->write(stmt->method);
+        }
+        this->write(" (");
+        bool first = true;
+        for (const auto& item : stmt->items) {
+            if (!first) this->write(", ");
+            first = false;
+            const bool plain = item.expr->type == SQLNodeKind::COLUMN && static_cast<Column*>(item.expr)->table.empty();
+            if (plain) {
+                visit(item.expr);
+            } else {
+                if (g == TypeGroup::SQLServer) unsupported("an index on an expression");
+                const bool call = item.expr->type == SQLNodeKind::FUNCTION_CALL;
+                const bool wrap = g == TypeGroup::MySQL || (pg && !call) || (!pg && item.parenthesized);
+                if (wrap) this->write('(');
+                visit(item.expr);
+                if (wrap) this->write(')');
+            }
+            if (item.order == 1) this->write(" ASC");
+            if (item.order == 2) this->write(" DESC");
+            if (item.nulls != 0) {
+                if (!pg && d != SQLDialect::DuckDB) unsupported("NULLS FIRST or NULLS LAST in an index");
+                this->write(item.nulls == 1 ? " NULLS FIRST" : " NULLS LAST");
+            }
+        }
+        this->write(')');
+        if (!stmt->method.empty() && !pg) {
+            this->write(" USING ");
+            this->write(stmt->method);
+        }
+        if (!stmt->include.empty()) {
+            this->write(" INCLUDE ");
+            write_column_names(stmt->include);
+        }
+        if (stmt->where) {
+            this->write(" WHERE ");
+            visit(stmt->where);
+        }
+    }
+
+    void visit_create_schema_stmt(CreateSchemaStmt* stmt) {
+        const SQLDialect d = this->dialect();
+        const TypeGroup g = target_group();
+        if (stmt->is_database ? !supports_create_database(d) : !supports_create_schema(d)) {
+            unsupported(stmt->is_database ? "CREATE DATABASE" : "CREATE SCHEMA");
+        }
+        if (stmt->if_not_exists && !supports_create_if_not_exists(d)) unsupported("CREATE SCHEMA IF NOT EXISTS");
+        if (!stmt->authorization.empty() && g != TypeGroup::Postgres && g != TypeGroup::SQLServer) unsupported("AUTHORIZATION");
+        if (stmt->name.empty() && stmt->authorization.empty()) unsupported("CREATE SCHEMA without a name");
+        this->write(stmt->is_database ? "CREATE DATABASE" : "CREATE SCHEMA");
+        if (stmt->if_not_exists) this->write(" IF NOT EXISTS");
+        if (!stmt->name.empty()) {
+            this->space();
+            write_identifier(stmt->name);
+        }
+        if (!stmt->authorization.empty()) {
+            this->write(" AUTHORIZATION ");
+            write_identifier(stmt->authorization);
+        }
+    }
+
+    void visit_create_sequence_stmt(CreateSequenceStmt* stmt) {
+        const SQLDialect d = this->dialect();
+        if (!supports_sequence(d)) unsupported("CREATE SEQUENCE");
+        if (stmt->if_not_exists && (!supports_create_if_not_exists(d))) unsupported("CREATE SEQUENCE IF NOT EXISTS");
+        if (stmt->or_replace && d != SQLDialect::Snowflake && d != SQLDialect::MariaDB) unsupported("CREATE OR REPLACE SEQUENCE");
+        if (stmt->temporary && target_group() != TypeGroup::Postgres) unsupported("TEMPORARY sequence");
+        this->write("CREATE");
+        if (stmt->or_replace) this->write(" OR REPLACE");
+        if (stmt->temporary) this->write(" TEMPORARY");
+        this->write(" SEQUENCE");
+        if (stmt->if_not_exists) this->write(" IF NOT EXISTS");
+        this->space();
+        visit(stmt->name);
+        if (!stmt->options.empty()) {
+            this->space();
+            write_sequence_options(stmt->options);
+        }
+    }
+
+    void visit_drop_sequence_stmt(DropSequenceStmt* stmt) {
+        if (!supports_sequence(this->dialect())) unsupported("DROP SEQUENCE");
+        write_drop(stmt, "DROP SEQUENCE", false);
+    }
+
+    void visit_comment_stmt(CommentStmt* stmt) {
+        const SQLDialect d = this->dialect();
+        if (!supports_comment_on(d)) unsupported("COMMENT ON");
+        if (d == SQLDialect::Oracle && stmt->object != "TABLE" && stmt->object != "COLUMN" && stmt->object != "MATERIALIZED VIEW") {
+            unsupported("COMMENT ON " + std::string(stmt->object));
+        }
+        this->write("COMMENT ON ");
+        this->write(stmt->object);
+        this->space();
+        bool first = true;
+        for (auto part : stmt->parts) {
+            if (!first) this->write('.');
+            first = false;
+            write_identifier(part);
+        }
+        this->write(" IS ");
+        if (stmt->text) visit(stmt->text);
+        else this->write("NULL");
+    }
+
+    // ------------------------------------------------------------------------
+    // DROP
+    // ------------------------------------------------------------------------
+
+    /// DROP <what> [IF EXISTS] names [CASCADE | RESTRICT]
+    void write_drop(DropObjectStmt* stmt, const char* what, bool schema) {
+        const SQLDialect d = this->dialect();
+        if (stmt->if_exists && !supports_drop_if_exists(d)) unsupported(std::string(what) + " IF EXISTS");
+        if (stmt->names.size() > 1 && !supports_drop_multiple(d)) unsupported(std::string(what) + " of several objects in one statement");
+        const bool cascade_ok = supports_drop_cascade(d, schema);
+        if (stmt->behavior == DropBehavior::CASCADE && !cascade_ok) unsupported(std::string(what) + " ... CASCADE");
+        this->write(what);
+        if (stmt->if_exists) this->write(" IF EXISTS");
+        this->space();
+        write_table_names(stmt->names);
+        if (stmt->behavior == DropBehavior::CASCADE) this->write(" CASCADE");
+        // RESTRICT is what every database does without it
+        const bool mysql_object = target_group() == TypeGroup::MySQL && (std::string_view(what).ends_with("TABLE") || std::string_view(what).ends_with("VIEW"));
+        if (stmt->behavior == DropBehavior::RESTRICT && (cascade_ok || mysql_object)) this->write(" RESTRICT");
     }
 
     void visit_drop_table_stmt(DropTableStmt* stmt) {
-        this->write("DROP TABLE");
-
-        if (stmt->if_exists) {
-            this->space();
-            this->write("IF EXISTS");
+        const SQLDialect d = this->dialect();
+        if (stmt->temporary && target_group() != TypeGroup::MySQL) unsupported("DROP TEMPORARY TABLE");
+        if ((stmt->cascade_constraints || stmt->purge) && d != SQLDialect::Oracle) unsupported("CASCADE CONSTRAINTS and PURGE");
+        if (d == SQLDialect::Oracle && stmt->cascade && !stmt->cascade_constraints) unsupported("DROP TABLE ... CASCADE (Oracle has CASCADE CONSTRAINTS, which drops less)");
+        if (d == SQLDialect::Oracle && stmt->cascade_constraints) {
+            if (stmt->if_exists) unsupported("DROP TABLE IF EXISTS");
+            if (stmt->names.size() > 1) unsupported("DROP TABLE of several tables");
+            this->write("DROP TABLE ");
+            visit(stmt->names.front());
+            this->write(" CASCADE CONSTRAINTS");
+            if (stmt->purge) this->write(" PURGE");
+            return;
         }
-
-        this->space();
-        visit(stmt->table);
+        write_drop(stmt, stmt->temporary ? "DROP TEMPORARY TABLE" : "DROP TABLE", false);
+        if (stmt->purge) this->write(" PURGE");
     }
 
     void visit_drop_view_stmt(DropViewStmt* stmt) {
-        this->write("DROP VIEW");
-
-        if (stmt->if_exists) {
-            this->space();
-            this->write("IF EXISTS");
-        }
-
-        this->space();
-        write_identifier(stmt->name);
+        if (stmt->materialized && !supports_materialized_view(this->dialect())) unsupported("DROP MATERIALIZED VIEW");
+        write_drop(stmt, stmt->materialized ? "DROP MATERIALIZED VIEW" : "DROP VIEW", false);
     }
 
     void visit_drop_index_stmt(DropIndexStmt* stmt) {
+        const SQLDialect d = this->dialect();
+        const TypeGroup g = target_group();
+        if (!supports_create_index(d)) unsupported("DROP INDEX");
+        if (stmt->concurrently && g != TypeGroup::Postgres) unsupported("DROP INDEX CONCURRENTLY");
+        const bool needs_table = g == TypeGroup::MySQL || g == TypeGroup::SQLServer || g == TypeGroup::BigQuery;
+        if (needs_table && !stmt->table) unsupported("DROP INDEX without ON table");
+        if (stmt->table && stmt->names.size() > 1) unsupported("DROP INDEX of several indexes ON a table");
+        if (stmt->if_exists && (d == SQLDialect::MySQL || d == SQLDialect::TiDB || d == SQLDialect::SingleStore)) unsupported("DROP INDEX IF EXISTS");
+        if (stmt->behavior == DropBehavior::CASCADE && g != TypeGroup::Postgres) unsupported("DROP INDEX ... CASCADE");
+        if (stmt->concurrently && stmt->behavior == DropBehavior::CASCADE) unsupported("DROP INDEX CONCURRENTLY ... CASCADE");
+        // an index name is unique in the schema except in MySQL, SQL Server and BigQuery, so ON table is not needed there
+        if (!supports_drop_if_exists(d) && stmt->if_exists) unsupported("DROP INDEX IF EXISTS");
+        if (stmt->names.size() > 1 && !supports_drop_multiple(d)) unsupported("DROP INDEX of several indexes");
         this->write("DROP INDEX");
-
-        if (stmt->if_exists) {
-            this->space();
-            this->write("IF EXISTS");
-        }
-
+        if (stmt->concurrently) this->write(" CONCURRENTLY");
+        if (stmt->if_exists) this->write(" IF EXISTS");
         this->space();
-        write_identifier(stmt->index_name);
+        write_table_names(stmt->names);
+        if (stmt->table && needs_table) {
+            this->write(" ON ");
+            visit(stmt->table);
+        }
+        if (stmt->behavior == DropBehavior::CASCADE) this->write(" CASCADE");
+        if (stmt->behavior == DropBehavior::RESTRICT && g == TypeGroup::Postgres) this->write(" RESTRICT");
     }
 
     void visit_drop_schema_stmt(DropSchemaStmt* stmt) {
-        this->write("DROP SCHEMA");
-
-        if (stmt->if_exists) {
-            this->space();
-            this->write("IF EXISTS");
+        const SQLDialect d = this->dialect();
+        if (stmt->is_database ? !supports_create_database(d) : !supports_create_schema(d)) {
+            unsupported(stmt->is_database ? "DROP DATABASE" : "DROP SCHEMA");
         }
+        write_drop(stmt, stmt->is_database ? "DROP DATABASE" : "DROP SCHEMA", true);
+    }
 
+    // ------------------------------------------------------------------------
+    // ALTER TABLE
+    // ------------------------------------------------------------------------
+
+    /// A copy of a string that lives as long as the generator output is built
+    [[nodiscard]] std::string_view arena_copy(const std::string& s) {
+        ddl_strings_.push_back(s);
+        return ddl_strings_.back();
+    }
+
+    std::deque<std::string> ddl_strings_;
+    std::deque<TableConstraint> ddl_constraints_;
+
+    /// The action that stands for a MODIFY of a column that only changes one thing (Oracle MODIFY c NOT NULL)
+    void write_alter_action(const AlterAction& a, SQLDialect source) {
+        using K = AlterAction::Kind;
+        const SQLDialect d = this->dialect();
+        const TypeGroup g = target_group();
+        const bool pg = g == TypeGroup::Postgres || d == SQLDialect::DuckDB;
+        const bool oracle = g == TypeGroup::Oracle;
+        switch (a.kind) {
+            case K::ADD_COLUMN:
+                if (a.if_not_exists && !supports_add_column_if_not_exists(d)) unsupported("ADD COLUMN IF NOT EXISTS");
+                this->write(oracle || g == TypeGroup::SQLServer ? "ADD " : "ADD COLUMN ");
+                if (a.if_not_exists) this->write("IF NOT EXISTS ");
+                write_column_def(a.column, nullptr, true);
+                break;
+            case K::DROP_COLUMN:
+                if (a.if_exists && !supports_alter_drop_if_exists(d)) unsupported("DROP COLUMN IF EXISTS");
+                if (a.behavior == DropBehavior::CASCADE && !pg) unsupported("DROP COLUMN ... CASCADE");
+                this->write("DROP COLUMN ");
+                if (a.if_exists) this->write("IF EXISTS ");
+                write_identifier(a.name);
+                if (a.behavior == DropBehavior::CASCADE) this->write(" CASCADE");
+                if (a.behavior == DropBehavior::RESTRICT && pg) this->write(" RESTRICT");
+                break;
+            case K::RENAME_COLUMN:
+                if (g == TypeGroup::SQLServer) unsupported("RENAME COLUMN (SQL Server uses sp_rename)");
+                this->write("RENAME COLUMN ");
+                write_identifier(a.name);
+                this->write(" TO ");
+                write_identifier(a.new_name);
+                break;
+            case K::RENAME_TO:
+                if (g == TypeGroup::SQLServer) unsupported("RENAME TO (SQL Server uses sp_rename)");
+                this->write("RENAME TO ");
+                write_identifier(a.new_name);
+                break;
+            case K::ALTER_TYPE:
+                write_alter_type(a.name, a.type, a.using_expr, a.set_data_type);
+                break;
+            case K::SET_DEFAULT:
+                if (g == TypeGroup::SQLServer || g == TypeGroup::SQLite) unsupported("ALTER COLUMN SET DEFAULT");
+                if (oracle) {
+                    this->write("MODIFY ");
+                    write_identifier(a.name);
+                    this->write(" DEFAULT ");
+                } else {
+                    this->write("ALTER COLUMN ");
+                    write_identifier(a.name);
+                    this->write(" SET DEFAULT ");
+                }
+                write_default_expr(a.expr);
+                break;
+            case K::DROP_DEFAULT:
+                if (g == TypeGroup::SQLServer || g == TypeGroup::SQLite) unsupported("ALTER COLUMN DROP DEFAULT");
+                if (oracle) {
+                    this->write("MODIFY ");
+                    write_identifier(a.name);
+                    this->write(" DEFAULT NULL");
+                } else {
+                    this->write("ALTER COLUMN ");
+                    write_identifier(a.name);
+                    this->write(" DROP DEFAULT");
+                }
+                break;
+            case K::SET_NOT_NULL:
+                if (g == TypeGroup::MySQL || g == TypeGroup::SQLServer || g == TypeGroup::SQLite || g == TypeGroup::BigQuery) {
+                    unsupported("ALTER COLUMN SET NOT NULL");
+                }
+                if (oracle) {
+                    this->write("MODIFY ");
+                    write_identifier(a.name);
+                    this->write(" NOT NULL");
+                } else {
+                    this->write("ALTER COLUMN ");
+                    write_identifier(a.name);
+                    this->write(" SET NOT NULL");
+                }
+                break;
+            case K::DROP_NOT_NULL:
+                if (g == TypeGroup::MySQL || g == TypeGroup::SQLServer || g == TypeGroup::SQLite) unsupported("ALTER COLUMN DROP NOT NULL");
+                if (oracle) {
+                    this->write("MODIFY ");
+                    write_identifier(a.name);
+                    this->write(" NULL");
+                } else {
+                    this->write("ALTER COLUMN ");
+                    write_identifier(a.name);
+                    this->write(" DROP NOT NULL");
+                }
+                break;
+            case K::ADD_CONSTRAINT:
+                if (g == TypeGroup::SQLite || g == TypeGroup::BigQuery) unsupported("ADD CONSTRAINT");
+                this->write("ADD ");
+                visit_table_constraint(a.constraint);
+                break;
+            case K::DROP_CONSTRAINT:
+                if (g == TypeGroup::SQLite) unsupported("DROP CONSTRAINT");
+                if (a.if_exists && !supports_alter_drop_if_exists(d)) unsupported("DROP CONSTRAINT IF EXISTS");
+                if (a.behavior == DropBehavior::CASCADE && !pg && !oracle) unsupported("DROP CONSTRAINT ... CASCADE");
+                if (oracle && a.behavior == DropBehavior::RESTRICT) unsupported("DROP CONSTRAINT ... RESTRICT");
+                this->write("DROP CONSTRAINT ");
+                if (a.if_exists) this->write("IF EXISTS ");
+                write_identifier(a.name);
+                if (a.behavior == DropBehavior::CASCADE) this->write(" CASCADE");
+                if (a.behavior == DropBehavior::RESTRICT && pg) this->write(" RESTRICT");
+                break;
+            case K::CHANGE_COLUMN:
+                if (g != TypeGroup::MySQL) unsupported("CHANGE COLUMN");
+                this->write("CHANGE COLUMN ");
+                write_identifier(a.name);
+                this->space();
+                write_column_def(a.column, nullptr, true);
+                break;
+            case K::MODIFY_COLUMN:
+                write_modify_column(a, source);
+                break;
+        }
+    }
+
+    void write_alter_type(std::string_view column, const TypeSpec& type, SQLNode* using_expr, bool set_data) {
+        const SQLDialect d = this->dialect();
+        const TypeGroup g = target_group();
+        if (using_expr && g != TypeGroup::Postgres && d != SQLDialect::DuckDB) unsupported("ALTER COLUMN ... TYPE ... USING");
+        switch (g) {
+            case TypeGroup::SQLite: unsupported("ALTER COLUMN ... TYPE");
+            case TypeGroup::MySQL: this->write("MODIFY COLUMN "); write_identifier(column); this->space(); write_type(type); return;
+            case TypeGroup::SQLServer: this->write("ALTER COLUMN "); write_identifier(column); this->space(); write_type(type); return;
+            case TypeGroup::Oracle: this->write("MODIFY "); write_identifier(column); this->space(); write_type(type); return;
+            default: break;
+        }
+        this->write("ALTER COLUMN ");
+        write_identifier(column);
+        const bool pg = g == TypeGroup::Postgres || d == SQLDialect::DuckDB;
+        this->write(pg && !set_data ? " TYPE " : " SET DATA TYPE ");
+        write_type(type);
+        if (using_expr) {
+            this->write(" USING ");
+            visit(using_expr);
+        }
+    }
+
+    /// MODIFY (MySQL, Oracle) and ALTER COLUMN c type (SQL Server). MySQL and SQL Server restate the whole
+    /// column, Oracle changes only what is written.
+    void write_modify_column(const AlterAction& a, SQLDialect source) {
+        using CK = ColumnConstraint::Kind;
+        const TypeGroup g = target_group();
+        ColumnDef* col = a.column;
+        const TypeGroup sg = type_group(source);
+        const bool full_redefinition_source = sg == TypeGroup::MySQL || sg == TypeGroup::SQLServer;
+        if (g == TypeGroup::MySQL && (full_redefinition_source || from_same_family(source))) {
+            this->write("MODIFY COLUMN ");
+            write_column_def(col, nullptr, true);
+            return;
+        }
+        if (g == TypeGroup::SQLServer && (full_redefinition_source || from_same_family(source))) {
+            if (col->type.empty()) unsupported("ALTER COLUMN without a type");
+            this->write("ALTER COLUMN ");
+            write_identifier(col->name);
+            this->space();
+            write_type(col->type);
+            for (const auto& c : col->constraints) {
+                if (c.kind != CK::NOT_NULL && c.kind != CK::NULL_) unsupported("ALTER COLUMN with constraints other than NULL and NOT NULL");
+                this->space();
+                this->write(c.kind == CK::NOT_NULL ? "NOT NULL" : "NULL");
+            }
+            return;
+        }
+        if (g == TypeGroup::Oracle && from_same_family(source)) {
+            this->write("MODIFY ");
+            write_column_def(col, nullptr, true, true);
+            return;
+        }
+        // another database: one change at a time that has a plain equivalent
+        if (!col->type.empty() && col->constraints.empty()) {
+            write_alter_type(col->name, col->type, nullptr, false);
+            return;
+        }
+        if (col->type.empty() && col->constraints.size() == 1 && col->constraints[0].name.empty()) {
+            AlterAction one;
+            one.name = col->name;
+            const auto& c = col->constraints[0];
+            if (c.kind == CK::NOT_NULL) one.kind = AlterAction::Kind::SET_NOT_NULL;
+            else if (c.kind == CK::NULL_) one.kind = AlterAction::Kind::DROP_NOT_NULL;
+            else if (c.kind == CK::DEFAULT) {
+                one.kind = AlterAction::Kind::SET_DEFAULT;
+                one.expr = c.expr;
+            } else {
+                unsupported("MODIFY COLUMN with this constraint");
+            }
+            write_alter_action(one, source);
+            return;
+        }
+        unsupported("MODIFY COLUMN that changes several things (the databases restate columns differently)");
+    }
+
+    void visit_alter_table_stmt(AlterTableStmt* stmt) {
+        using K = AlterAction::Kind;
+        const SQLDialect d = this->dialect();
+        const TypeGroup g = target_group();
+        if (stmt->actions.empty()) unsupported("ALTER TABLE without an action");
+        if (stmt->if_exists && !supports_alter_if_exists(d)) unsupported("ALTER TABLE IF EXISTS");
+        const size_t n = stmt->actions.size();
+        const bool all_add = [&] { for (auto& a : stmt->actions) if (a.kind != K::ADD_COLUMN || a.if_not_exists) return false; return true; }();
+        const bool all_modify = [&] { for (auto& a : stmt->actions) if (a.kind != K::MODIFY_COLUMN) return false; return true; }();
+        if (n > 1 && !supports_alter_multiple(d)) {
+            const bool merged = (g == TypeGroup::SQLServer && all_add) || (g == TypeGroup::Oracle && (all_add || (all_modify && from_same_family(stmt->source))));
+            if (!merged) unsupported("several actions in one ALTER TABLE");
+        }
+        this->write("ALTER TABLE ");
+        if (stmt->if_exists) this->write("IF EXISTS ");
+        visit(stmt->table);
         this->space();
-        write_identifier(stmt->name);
+        if (n > 1 && g == TypeGroup::SQLServer && all_add) {
+            this->write("ADD ");
+            bool first = true;
+            for (auto& a : stmt->actions) {
+                if (!first) this->write(", ");
+                first = false;
+                write_column_def(a.column, nullptr, true);
+            }
+            return;
+        }
+        if (n > 1 && g == TypeGroup::Oracle) {
+            this->write(all_add ? "ADD (" : "MODIFY (");
+            bool first = true;
+            for (auto& a : stmt->actions) {
+                if (!first) this->write(", ");
+                first = false;
+                write_column_def(a.column, nullptr, true);
+            }
+            this->write(')');
+            return;
+        }
+        bool first = true;
+        for (auto& a : stmt->actions) {
+            if (!first) this->write(", ");
+            first = false;
+            write_alter_action(a, stmt->source);
+        }
     }
 
     // ========================================================================
@@ -3514,122 +4818,6 @@ private:
     // Additional DDL Visitors
     // ========================================================================
 
-    void visit_alter_table_stmt(AlterTableStmt* stmt) {
-        this->write("ALTER TABLE");
-        this->space();
-        visit(stmt->table);
-        this->space();
-
-        switch (stmt->operation) {
-            case AlterOperation::ADD_COLUMN:
-                this->write("ADD COLUMN");
-                this->space();
-                if (stmt->column_def) visit_column_def(stmt->column_def);
-                break;
-            case AlterOperation::DROP_COLUMN:
-                this->write("DROP COLUMN");
-                this->space();
-                write_identifier(stmt->old_name);
-                break;
-            case AlterOperation::MODIFY_COLUMN:
-                this->write("MODIFY COLUMN");
-                this->space();
-                if (stmt->column_def) visit_column_def(stmt->column_def);
-                break;
-            case AlterOperation::RENAME_COLUMN:
-                this->write("RENAME COLUMN");
-                this->space();
-                write_identifier(stmt->old_name);
-                this->space();
-                this->write("TO");
-                this->space();
-                write_identifier(stmt->new_name);
-                break;
-            case AlterOperation::RENAME_TABLE:
-                this->write("RENAME TO");
-                this->space();
-                write_identifier(stmt->new_name);
-                break;
-        }
-    }
-
-    void visit_column_def(ColumnDef* col) {
-        write_identifier(col->name);
-        this->space();
-        this->write(col->type);
-        if (col->not_null) {
-            this->space();
-            this->write("NOT NULL");
-        }
-        if (col->primary_key) {
-            this->space();
-            this->write("PRIMARY KEY");
-        }
-        if (col->unique) {
-            this->space();
-            this->write("UNIQUE");
-        }
-        if (col->auto_increment) {
-            this->space();
-            this->write("AUTO_INCREMENT");
-        }
-        if (col->default_value) {
-            this->space();
-            this->write("DEFAULT");
-            this->space();
-            visit(col->default_value);
-        }
-    }
-
-    void visit_table_constraint(TableConstraint* constraint) {
-        switch (constraint->constraint_type) {
-            case TableConstraint::Type::PRIMARY_KEY:
-                this->write("PRIMARY KEY");
-                this->space();
-                this->write('(');
-                this->write_list(constraint->columns, [this](std::string_view col) {
-                    write_identifier(col);
-                });
-                this->write(')');
-                break;
-            case TableConstraint::Type::FOREIGN_KEY:
-                this->write("FOREIGN KEY");
-                this->space();
-                this->write('(');
-                this->write_list(constraint->columns, [this](std::string_view col) {
-                    write_identifier(col);
-                });
-                this->write(')');
-                this->space();
-                this->write("REFERENCES");
-                this->space();
-                if (constraint->ref_table) visit(constraint->ref_table);
-                this->space();
-                this->write('(');
-                this->write_list(constraint->ref_columns, [this](std::string_view col) {
-                    write_identifier(col);
-                });
-                this->write(')');
-                break;
-            case TableConstraint::Type::UNIQUE:
-                this->write("UNIQUE");
-                this->space();
-                this->write('(');
-                this->write_list(constraint->columns, [this](std::string_view col) {
-                    write_identifier(col);
-                });
-                this->write(')');
-                break;
-            case TableConstraint::Type::CHECK:
-                this->write("CHECK");
-                this->space();
-                this->write('(');
-                if (constraint->check_expr) visit(constraint->check_expr);
-                this->write(')');
-                break;
-        }
-    }
-
     void visit_create_tablespace_stmt(CreateTablespaceStmt* stmt) {
         this->write("CREATE TABLESPACE");
         this->space();
@@ -3720,18 +4908,37 @@ private:
     }
 
     void visit_rollback_stmt(RollbackStmt* stmt) {
+        const SQLDialect d = this->dialect();
+        const TypeGroup g = target_group();
+        if (!stmt->savepoint_name.empty() && !supports_savepoint(d)) unsupported("ROLLBACK TO SAVEPOINT");
         this->write("ROLLBACK");
+        if (!stmt->keyword.empty()) {
+            // WORK and TRANSACTION are noise words, written only where the database accepts them
+            const bool work = ddl_upper(stmt->keyword) == "WORK";
+            if (work && g != TypeGroup::SQLite) this->write(" WORK");
+            if (!work && g != TypeGroup::MySQL && g != TypeGroup::Oracle) this->write(g == TypeGroup::SQLServer && ddl_upper(stmt->keyword) == "TRAN" ? " TRAN" : " TRANSACTION");
+        }
         if (!stmt->savepoint_name.empty()) {
-            this->space();
-            this->write("TO");
-            this->space();
+            if (g == TypeGroup::SQLServer) {
+                if (stmt->keyword.empty()) this->write(" TRANSACTION");
+                this->space();
+            } else {
+                this->write(" TO SAVEPOINT ");
+            }
             write_identifier(stmt->savepoint_name);
         }
     }
 
     void visit_savepoint_stmt(SavepointStmt* stmt) {
-        this->write("SAVEPOINT");
-        this->space();
+        const SQLDialect d = this->dialect();
+        const TypeGroup g = target_group();
+        if (!supports_savepoint(d)) unsupported(stmt->release ? "RELEASE SAVEPOINT" : "SAVEPOINT");
+        if (stmt->release) {
+            if (g == TypeGroup::Oracle || g == TypeGroup::SQLServer) unsupported("RELEASE SAVEPOINT");
+            this->write("RELEASE SAVEPOINT ");
+        } else {
+            this->write(g == TypeGroup::SQLServer ? "SAVE TRANSACTION " : "SAVEPOINT ");
+        }
         write_identifier(stmt->name);
     }
 
@@ -4270,7 +5477,7 @@ private:
         // Handle ELSEIF clauses using the proper elseif_branches field
         for (const auto& elsif_branch : stmt->elseif_branches) {
             this->space();
-            this->write("ELSEIF");
+            this->write(this->dialect() == SQLDialect::Oracle ? "ELSIF" : "ELSEIF");
             this->space();
             if (elsif_branch.first) visit(elsif_branch.first);  // condition
             this->space();
@@ -4714,38 +5921,46 @@ private:
     // ========================================================================
 
     void visit_create_model_stmt(CreateModelStmt* stmt) {
+        if (this->dialect() != SQLDialect::BigQuery) unsupported("CREATE MODEL");
         this->write("CREATE");
-        if (stmt->or_replace) {
-            this->space();
-            this->write("OR REPLACE");
+        if (stmt->or_replace) this->write(" OR REPLACE");
+        this->write(" MODEL");
+        if (stmt->if_not_exists) this->write(" IF NOT EXISTS");
+        this->space();
+        if (stmt->model_ref) visit(stmt->model_ref);
+        else write_identifier(stmt->model_name);
+        if (!stmt->options.empty()) {
+            this->write(" OPTIONS (");
+            bool first = true;
+            for (const auto& o : stmt->options) {
+                if (!first) this->write(", ");
+                first = false;
+                this->write(o.first);
+                this->write(" = ");
+                visit(o.second);
+            }
+            this->write(')');
+        } else if (!stmt->model_type.empty()) {
+            this->write(" OPTIONS (model_type = '");
+            this->write(stmt->model_type);
+            this->write("')");
         }
-        this->space();
-        this->write("MODEL");
-        this->space();
-        write_identifier(stmt->model_name);
-        this->space();
-        this->write("OPTIONS");
-        this->space();
-        this->write('(');
-        this->write("model_type=");
-        this->write('\'');
-        this->write(stmt->model_type);
-        this->write('\'');
-        this->write(')');
-        this->space();
-        this->write("AS");
-        this->space();
-        if (stmt->training_query) visit(stmt->training_query);
+        if (stmt->training_query) {
+            this->write(" AS ");
+            visit(stmt->training_query);
+        }
     }
 
     void visit_drop_model_stmt(DropModelStmt* stmt) {
+        if (this->dialect() != SQLDialect::BigQuery) unsupported("DROP MODEL");
         this->write("DROP MODEL");
         if (stmt->if_exists) {
             this->space();
             this->write("IF EXISTS");
         }
         this->space();
-        write_identifier(stmt->model_name);
+        if (stmt->model_ref) visit(stmt->model_ref);
+        else write_identifier(stmt->model_name);
     }
 
     void visit_ml_predict_expr(MLPredictExpr* expr) {

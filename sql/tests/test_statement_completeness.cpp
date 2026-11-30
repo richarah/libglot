@@ -69,7 +69,8 @@ TEST_CASE("a second statement or an unknown clause is never cut off silently") {
         "SELECT 1; END",
         "OPTIMIZE t ZORDER BY (c)",
         "CACHE TABLE t",
-        "ALTER TABLE t ADD COLUMN c INT NOT NULL DEFAULT 0",
+        "ALTER TABLE t SET SCHEMA s",
+        "ALTER TABLE t ADD COLUMN c INT NOT NULL DEFAULT 0 DEFERRABLE",
         "CREATE PROJECTION p AS SELECT * FROM t SEGMENTED BY HASH(id)",
         "DELETE FROM t WHERE a = 1 ORDER BY b",
     };
@@ -142,10 +143,12 @@ TEST_CASE("parse_top_level followed by more statements raises when the first is 
     CHECK(out[2] == "SELECT 3");
 }
 
-TEST_CASE("CREATE TABLE is not written with a placeholder for the columns") {
+TEST_CASE("CREATE TABLE writes its columns, and what is not read raises") {
+    CHECK(gen("CREATE TABLE users (id INT, name VARCHAR(100))") == R"(CREATE TABLE "users" ("id" INT, "name" VARCHAR(100)))");
+    CHECK(gen("CREATE TEMPORARY TABLE s (a INT)") == R"(CREATE TEMPORARY TABLE "s" ("a" INT))");
     for (auto d : kDialects) {
-        check_error("CREATE TABLE users (id INT, name VARCHAR(100))", d);
-        check_error("CREATE TEMPORARY TABLE s (a INT)", d);
+        check_error("CREATE TABLE users (id INT, name VARCHAR(100)) PARTITIONS 4", d);
+        check_error("CREATE TABLE users (id INT SOMETHING_UNKNOWN, name VARCHAR(100))", d);
     }
     CHECK(gen("CREATE TABLE t2 AS SELECT a FROM t") == R"(CREATE TABLE "t2" AS SELECT "a" FROM "t")");
     CHECK(gen("CREATE TEMP TABLE t2 AS SELECT a FROM t") == R"(CREATE TEMPORARY TABLE "t2" AS SELECT "a" FROM "t")");

@@ -152,8 +152,11 @@ public:
             return parse_commit();
         } else if (check(TK::ROLLBACK)) {
             return parse_rollback();
-        } else if (check(TK::SAVEPOINT)) {
+        } else if (check(TK::SAVEPOINT) || (cur_word("RELEASE") && name_like(peek(1))) ||
+                   (cur_word("SAVE") && (peek_word(1, "TRANSACTION") || peek_word(1, "TRAN")))) {
             return parse_savepoint();
+        } else if (cur_word("COMMENT") && peek_word(1, "ON")) {
+            return parse_comment_on();
         } else if (check(TK::SET)) {
             return parse_set();
         } else if (check(TK::SHOW)) {
@@ -1677,8 +1680,19 @@ public:
         return expr;
     }
 
-    /// Parse table reference (simplified for Phase C1)
+    /// Parse table reference: [ONLY] [database.][schema.]table
     TableRef* parse_table_ref() {
+        bool only = false;
+        if (this->check(TK::ONLY) && this->peek(1).type == TK::IDENTIFIER) {
+            (void)this->advance();
+            only = true;
+        }
+        TableRef* ref = parse_table_ref_name();
+        ref->only = only;
+        return ref;
+    }
+
+    TableRef* parse_table_ref_name() {
         // SQL Server temporary tables: #table or ##table
         std::string_view prefix = "";
         if (this->check(TK::HASH)) {
@@ -2408,6 +2422,15 @@ public:
         // Regular table reference
         auto table = parse_table_ref();
 
+        // FOR SYSTEM_TIME AS OF expr
+        auto parse_system_time = [&]() {
+            if (check(TK::FOR) && peek_word(1, "SYSTEM_TIME") && peek_word(2, "AS") && peek_word(3, "OF")) {
+                for (int i = 0; i < 4; ++i) (void)advance();
+                table->system_time = parse_expression();
+            }
+        };
+        parse_system_time();
+
         // Check for optional alias: table_name AS alias or table_name alias
         if (match(TK::AS)) {
             if (check(TK::LPAREN) || check(TK::RPAREN) || check(TK::COMMA) ||
@@ -2427,6 +2450,24 @@ public:
                 // This is an alias without AS
                 table->alias = advance().text;
             }
+        }
+
+        if (!table->system_time) parse_system_time();
+
+        // SQL Server table hints: WITH (NOLOCK, INDEX (i))
+        if (check(TK::WITH) && peek(1).type == TK::LPAREN) {
+            (void)advance();
+            (void)advance();
+            const size_t hint_start = this->pos_;
+            int depth = 1;
+            while (!is_eof() && !check(TK::SEMICOLON)) {
+                if (check(TK::LPAREN)) ++depth;
+                else if (check(TK::RPAREN) && --depth == 0) break;
+                (void)advance();
+            }
+            if (this->pos_ == hint_start || !check(TK::RPAREN)) error("Expected a table hint");
+            table->hints = text_between(hint_start, this->pos_);
+            expect(TK::RPAREN);
         }
 
         // TABLESAMPLE [method] (percent) [REPEATABLE (seed)]
@@ -2724,14 +2765,665 @@ public:
         return stmt;
     }
 
+    // ========================================================================
+    // DDL helpers
+    // ========================================================================
+
+    [[nodiscard]] bool cur_word(std::string_view w) const noexcept { return !is_eof() && is_word(current(), w); }
+    [[nodiscard]] bool peek_word(size_t n, std::string_view w) const noexcept { return is_word(peek(n), w); }
+
+    /// A word that can be a name: a plain word, a "quoted" or [quoted] name, a #temp name
+    [[nodiscard]] static bool name_like(const TokenType& t) noexcept {
+        if (t.text.empty() || t.type == TK::STRING || t.text == "[]") return false;
+        const unsigned char c = static_cast<unsigned char>(t.text[0]);
+        return std::isalpha(c) || c == '_' || c == '"' || c == '`' || c == '[' || c == '#' || c == '@';
+    }
+
+    /// IF NOT EXISTS (true when it was there)
+    bool match_if_not_exists() {
+        if (cur_word("IF") && peek_word(1, "NOT") && peek_word(2, "EXISTS")) {
+            for (int i = 0; i < 3; ++i) (void)advance();
+            return true;
+        }
+        return false;
+    }
+
+    /// IF EXISTS (true when it was there)
+    bool match_if_exists() {
+        if (cur_word("IF") && peek_word(1, "EXISTS")) {
+            (void)advance();
+            (void)advance();
+            return true;
+        }
+        return false;
+    }
+
+    /// MySQL index lines inside CREATE TABLE: KEY name (cols), INDEX (cols). A column can be called key or index:
+    /// key VARCHAR(10) is a column, because VARCHAR is a type.
+    [[nodiscard]] bool at_mysql_index_definition() const noexcept {
+        if (!(cur_word("KEY") || cur_word("INDEX"))) return false;
+        if (peek(1).type == TK::LPAREN) return true;
+        if (!name_like(peek(1)) || peek(2).type != TK::LPAREN) return false;
+        static constexpr std::string_view types[] = {"INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "MEDIUMINT", "TEXT",
+            "VARCHAR", "CHAR", "CHARACTER", "BOOLEAN", "BOOL", "DATE", "TIME", "TIMESTAMP", "DATETIME", "DOUBLE", "FLOAT",
+            "REAL", "DECIMAL", "NUMERIC", "NUMBER", "BLOB", "JSON", "UUID", "BINARY", "VARBINARY", "BIT", "ENUM", "STRING",
+            "NVARCHAR", "NCHAR", "VARCHAR2", "DEC", "YEAR", "SET", "VECTOR"};
+        for (auto t : types) if (peek_word(1, t)) return false;
+        return true;
+    }
+
+    /// The source text from the token at index from up to and including the token before index to
+    [[nodiscard]] std::string_view text_between(size_t from, size_t to) const {
+        const auto& a = this->tokens_[from];
+        const auto& b = this->tokens_[to - 1];
+        return std::string_view(a.text.data(), static_cast<size_t>(b.text.data() + b.text.size() - a.text.data()));
+    }
+
+    /// The rest of a list item (up to the next comma or closing parenthesis) is not read
+    void skip_item_unread(SQLNode* owner) {
+        if (is_eof() || check(TK::COMMA) || check(TK::RPAREN) || check(TK::SEMICOLON)) return;
+        const size_t start = this->pos_;
+        int depth = 0;
+        while (!is_eof() && !check(TK::SEMICOLON)) {
+            if (depth == 0 && (check(TK::COMMA) || check(TK::RPAREN))) break;
+            if (check(TK::LPAREN)) ++depth;
+            else if (check(TK::RPAREN)) --depth;
+            (void)advance();
+        }
+        mark_statement_unread(owner, start);
+    }
+
+    [[nodiscard]] static std::string upper_word(std::string_view w) {
+        std::string s(w);
+        for (auto& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return s;
+    }
+
+    /// A word that starts a column constraint, so it cannot be a type name
+    [[nodiscard]] bool at_constraint_word() const noexcept {
+        static constexpr std::string_view words[] = {"CONSTRAINT", "NOT", "NULL", "DEFAULT", "PRIMARY", "UNIQUE", "CHECK",
+            "REFERENCES", "COLLATE", "GENERATED", "AS", "AUTO_INCREMENT", "AUTOINCREMENT", "COMMENT", "IDENTITY",
+            "DISTKEY", "SORTKEY", "ON"};
+        for (auto w : words) if (is_word(current(), w)) return true;
+        return false;
+    }
+
+    /// A type: INT, VARCHAR(10), DOUBLE PRECISION, TIMESTAMP(3) WITH TIME ZONE, INT[], INT UNSIGNED, ARRAY<INT64>.
+    /// Returns an empty type when the current word is not a type (SQLite columns can have none).
+    TypeSpec parse_type_spec(SQLNode* owner) {
+        (void)owner;
+        TypeSpec t;
+        t.source = dialect_;
+        if (is_eof() || !name_like(current()) || at_constraint_word()) return t;
+        auto read_name = [&]() {
+            const size_t s = this->pos_;
+            (void)advance();
+            while (check(TK::DOT) && name_like(peek(1))) {
+                (void)advance();
+                (void)advance();
+            }
+            std::string_view text = text_between(s, this->pos_);
+            // [int] is the type int
+            if (text.size() > 2 && text.front() == '[' && text.back() == ']' && text.find('.') == std::string_view::npos) {
+                bool plain = true;
+                for (size_t i = 1; i + 1 < text.size(); ++i) {
+                    const unsigned char c = static_cast<unsigned char>(text[i]);
+                    plain = plain && (std::isalnum(c) || c == '_');
+                }
+                if (plain) text = text.substr(1, text.size() - 2);
+            }
+            return text;
+        };
+        t.words.push_back(read_name());
+        const std::string first = upper_word(t.words[0]);
+        if (first == "DOUBLE" && cur_word("PRECISION")) {
+            t.words.push_back(advance().text);
+        } else if ((first == "CHARACTER" || first == "CHAR" || first == "NCHAR" || first == "BIT") && cur_word("VARYING")) {
+            t.words.push_back(advance().text);
+        } else if (first == "NATIONAL" && (cur_word("CHARACTER") || cur_word("CHAR"))) {
+            t.words.push_back(advance().text);
+            if (cur_word("VARYING")) t.words.push_back(advance().text);
+        }
+        if (check(TK::LPAREN)) {
+            (void)advance();
+            while (true) {
+                const size_t s = this->pos_;
+                int depth = 0;
+                while (!is_eof()) {
+                    if (check(TK::LPAREN)) ++depth;
+                    else if (check(TK::RPAREN)) {
+                        if (depth == 0) break;
+                        --depth;
+                    } else if (check(TK::COMMA) && depth == 0) break;
+                    (void)advance();
+                }
+                if (this->pos_ == s) error("Expected a type argument");
+                t.args.push_back(text_between(s, this->pos_));
+                if (!match(TK::COMMA)) break;
+            }
+            expect(TK::RPAREN);
+        }
+        if (cur_word("WITH") && (peek_word(1, "TIME") || (peek_word(1, "LOCAL") && peek_word(2, "TIME")))) {
+            (void)advance();
+            t.time_zone = 1;
+            if (cur_word("LOCAL")) {
+                (void)advance();
+                t.time_zone = 3;
+            }
+            (void)advance();
+            if (!cur_word("ZONE")) error("Expected ZONE");
+            (void)advance();
+        } else if (cur_word("WITHOUT") && peek_word(1, "TIME")) {
+            (void)advance();
+            (void)advance();
+            if (!cur_word("ZONE")) error("Expected ZONE");
+            (void)advance();
+            t.time_zone = 2;
+        }
+        if (check(TK::LT)) {
+            (void)advance();
+            const char* begin = current().text.data();
+            int depth = 1;
+            const char* end = nullptr;
+            while (!is_eof() && !check(TK::SEMICOLON)) {
+                const auto& tok = current();
+                if (tok.text == "<") ++depth;
+                else if (tok.text == ">" || tok.text == ">>") {
+                    depth -= static_cast<int>(tok.text.size());
+                    if (depth <= 0) {
+                        end = tok.text.data() + tok.text.size() - 1;
+                        (void)advance();
+                        break;
+                    }
+                }
+                (void)advance();
+            }
+            if (!end || depth != 0) error("Expected > to close the type arguments");
+            t.has_angle = true;
+            t.angle_args = std::string_view(begin, static_cast<size_t>(end - begin));
+        }
+        {
+            const size_t s = this->pos_;
+            bool any = false;
+            while (true) {
+                if (!is_eof() && current().text == "[]") {
+                    (void)advance();
+                    any = true;
+                } else if (check(TK::LBRACKET)) {
+                    (void)advance();
+                    if (check(TK::NUMBER)) (void)advance();
+                    expect(TK::RBRACKET);
+                    any = true;
+                } else {
+                    break;
+                }
+            }
+            if (any) t.array_suffix = text_between(s, this->pos_);
+        }
+        while (true) {
+            if (cur_word("UNSIGNED")) {
+                (void)advance();
+                t.is_unsigned = true;
+            } else if (cur_word("ZEROFILL")) {
+                (void)advance();
+                t.zerofill = true;
+            } else if (cur_word("CHARACTER") && peek_word(1, "SET")) {
+                (void)advance();
+                (void)advance();
+                t.character_set = advance().text;
+            } else if (cur_word("CHARSET")) {
+                (void)advance();
+                t.character_set = advance().text;
+            } else if (cur_word("COLLATE")) {
+                (void)advance();
+                t.collate = read_name();
+            } else {
+                break;
+            }
+        }
+        return t;
+    }
+
+    /// The action after ON DELETE or ON UPDATE
+    std::string_view parse_fk_action() {
+        if (cur_word("CASCADE")) { (void)advance(); return "CASCADE"; }
+        if (cur_word("RESTRICT")) { (void)advance(); return "RESTRICT"; }
+        if (cur_word("SET") && peek_word(1, "NULL")) { (void)advance(); (void)advance(); return "SET NULL"; }
+        if (cur_word("SET") && peek_word(1, "DEFAULT")) { (void)advance(); (void)advance(); return "SET DEFAULT"; }
+        if (cur_word("NO") && peek_word(1, "ACTION")) { (void)advance(); (void)advance(); return "NO ACTION"; }
+        error("Expected CASCADE, RESTRICT, SET NULL, SET DEFAULT or NO ACTION");
+        return {};
+    }
+
+    [[nodiscard]] bool at_fk_action(size_t n) const noexcept {
+        return peek_word(n, "CASCADE") || peek_word(n, "RESTRICT") || peek_word(n, "SET") || peek_word(n, "NO");
+    }
+
+    /// REFERENCES t (a, b) ON DELETE x ON UPDATE y
+    void parse_references(TableRef*& table, std::vector<std::string_view>& columns, std::string_view& on_delete,
+                          std::string_view& on_update) {
+        (void)advance();  // REFERENCES
+        table = parse_table_ref();
+        if (check(TK::LPAREN)) columns = parse_identifier_list();
+        while (cur_word("ON") && (peek_word(1, "DELETE") || peek_word(1, "UPDATE")) && at_fk_action(2)) {
+            const bool del = peek_word(1, "DELETE");
+            (void)advance();
+            (void)advance();
+            (del ? on_delete : on_update) = parse_fk_action();
+        }
+    }
+
+    /// A signed number: 5, -5, +5
+    std::string_view parse_signed_number() {
+        const size_t s = this->pos_;
+        if (check(TK::MINUS) || check(TK::PLUS)) (void)advance();
+        if (!check(TK::NUMBER)) error("Expected a number");
+        (void)advance();
+        return text_between(s, this->pos_);
+    }
+
+    /// START WITH 1 INCREMENT BY 2 MINVALUE 1 NO MAXVALUE CACHE 10 CYCLE AS bigint ORDER
+    void parse_sequence_options(std::vector<SeqOption>& options) {
+        using K = SeqOption::Kind;
+        while (!is_eof() && !check(TK::SEMICOLON) && !check(TK::RPAREN)) {
+            (void)match(TK::COMMA);
+            if (cur_word("START")) {
+                (void)advance();
+                if (cur_word("WITH")) (void)advance();
+                options.push_back({K::START, parse_signed_number()});
+            } else if (cur_word("INCREMENT")) {
+                (void)advance();
+                if (cur_word("BY")) (void)advance();
+                options.push_back({K::INCREMENT, parse_signed_number()});
+            } else if (cur_word("MINVALUE")) {
+                (void)advance();
+                options.push_back({K::MINVALUE, parse_signed_number()});
+            } else if (cur_word("MAXVALUE")) {
+                (void)advance();
+                options.push_back({K::MAXVALUE, parse_signed_number()});
+            } else if (cur_word("NOMINVALUE") || (cur_word("NO") && peek_word(1, "MINVALUE"))) {
+                (void)advance();
+                if (cur_word("MINVALUE")) (void)advance();
+                options.push_back({K::NO_MINVALUE, {}});
+            } else if (cur_word("NOMAXVALUE") || (cur_word("NO") && peek_word(1, "MAXVALUE"))) {
+                (void)advance();
+                if (cur_word("MAXVALUE")) (void)advance();
+                options.push_back({K::NO_MAXVALUE, {}});
+            } else if (cur_word("CACHE")) {
+                (void)advance();
+                options.push_back({K::CACHE, parse_signed_number()});
+            } else if (cur_word("NOCACHE") || (cur_word("NO") && peek_word(1, "CACHE"))) {
+                (void)advance();
+                if (cur_word("CACHE")) (void)advance();
+                options.push_back({K::NO_CACHE, {}});
+            } else if (cur_word("CYCLE")) {
+                (void)advance();
+                options.push_back({K::CYCLE, {}});
+            } else if (cur_word("NOCYCLE") || (cur_word("NO") && peek_word(1, "CYCLE"))) {
+                (void)advance();
+                if (cur_word("CYCLE")) (void)advance();
+                options.push_back({K::NO_CYCLE, {}});
+            } else if (cur_word("ORDER")) {
+                (void)advance();
+                options.push_back({K::ORDER, {}});
+            } else if (cur_word("NOORDER") || (cur_word("NO") && peek_word(1, "ORDER"))) {
+                (void)advance();
+                if (cur_word("ORDER")) (void)advance();
+                options.push_back({K::NO_ORDER, {}});
+            } else if (cur_word("AS") && name_like(peek(1))) {
+                (void)advance();
+                options.push_back({K::AS_TYPE, advance().text});
+            } else {
+                return;  // not read: the caller keeps the rest
+            }
+        }
+    }
+
+    /// name type constraints
+    ColumnDef* parse_column_def(SQLNode* owner) {
+        auto* col = this->template create_node<ColumnDef>();
+        if (!name_like(current())) error("Expected a column name");
+        col->name = advance().text;
+        col->type = parse_type_spec(owner);
+        parse_column_constraints(col, owner);
+        return col;
+    }
+
+    void parse_column_constraints(ColumnDef* col, SQLNode* owner) {
+        using K = ColumnConstraint::Kind;
+        while (!is_eof() && !check(TK::COMMA) && !check(TK::RPAREN) && !check(TK::SEMICOLON)) {
+            ColumnConstraint c;
+            if (cur_word("CONSTRAINT") && name_like(peek(1))) {
+                (void)advance();
+                c.name = advance().text;
+            }
+            if (cur_word("NOT") && peek_word(1, "NULL")) {
+                (void)advance();
+                (void)advance();
+                c.kind = K::NOT_NULL;
+            } else if (cur_word("NULL")) {
+                (void)advance();
+                c.kind = K::NULL_;
+            } else if (cur_word("DEFAULT")) {
+                (void)advance();
+                c.kind = K::DEFAULT;
+                c.expr = parse_expression();
+            } else if (cur_word("PRIMARY") && peek_word(1, "KEY")) {
+                (void)advance();
+                (void)advance();
+                c.kind = K::PRIMARY_KEY;
+            } else if (cur_word("UNIQUE")) {
+                (void)advance();
+                c.kind = K::UNIQUE;
+            } else if (cur_word("REFERENCES")) {
+                c.kind = K::REFERENCES;
+                parse_references(c.ref_table, c.ref_columns, c.on_delete, c.on_update);
+            } else if (cur_word("CHECK") && peek(1).type == TK::LPAREN) {
+                (void)advance();
+                (void)advance();
+                c.kind = K::CHECK;
+                c.expr = parse_expression();
+                expect(TK::RPAREN);
+            } else if (cur_word("GENERATED")) {
+                (void)advance();
+                bool always = true;
+                bool on_null = false;
+                if (cur_word("ALWAYS")) {
+                    (void)advance();
+                } else if (cur_word("BY") && peek_word(1, "DEFAULT")) {
+                    (void)advance();
+                    (void)advance();
+                    always = false;
+                    if (cur_word("ON") && peek_word(1, "NULL")) {
+                        (void)advance();
+                        (void)advance();
+                        on_null = true;
+                    }
+                } else {
+                    error("Expected ALWAYS or BY DEFAULT after GENERATED");
+                }
+                if (!cur_word("AS")) error("Expected AS after GENERATED");
+                (void)advance();
+                if (cur_word("IDENTITY")) {
+                    (void)advance();
+                    c.kind = K::IDENTITY;
+                    c.always = always;
+                    c.on_null = on_null;
+                    if (match(TK::LPAREN)) {
+                        parse_sequence_options(c.seq_options);
+                        expect(TK::RPAREN);
+                    }
+                } else {
+                    expect(TK::LPAREN);
+                    c.kind = K::GENERATED_EXPR;
+                    c.expr = parse_expression();
+                    expect(TK::RPAREN);
+                    if (cur_word("STORED")) { (void)advance(); c.stored = 1; }
+                    else if (cur_word("VIRTUAL")) { (void)advance(); c.stored = 2; }
+                }
+            } else if (cur_word("AS") && peek(1).type == TK::LPAREN) {
+                (void)advance();
+                (void)advance();
+                c.kind = K::GENERATED_EXPR;
+                c.generated_keyword = false;
+                c.expr = parse_expression();
+                expect(TK::RPAREN);
+                if (cur_word("STORED")) { (void)advance(); c.stored = 1; }
+                else if (cur_word("VIRTUAL")) { (void)advance(); c.stored = 2; }
+            } else if (cur_word("AUTO_INCREMENT")) {
+                (void)advance();
+                c.kind = K::AUTO_INCREMENT;
+            } else if (cur_word("AUTOINCREMENT")) {
+                (void)advance();
+                c.kind = K::AUTOINCREMENT;
+            } else if (cur_word("COMMENT") && peek(1).type == TK::STRING) {
+                (void)advance();
+                c.kind = K::COMMENT;
+                c.expr = parse_primary();
+            } else if (cur_word("ON") && peek_word(1, "UPDATE")) {
+                (void)advance();
+                (void)advance();
+                c.kind = K::ON_UPDATE;
+                c.expr = parse_expression();
+            } else if (cur_word("DISTKEY")) {
+                (void)advance();
+                c.kind = K::DISTKEY;
+            } else if (cur_word("SORTKEY")) {
+                (void)advance();
+                c.kind = K::SORTKEY;
+            } else if (cur_word("IDENTITY")) {
+                (void)advance();
+                c.kind = K::IDENTITY_FUNC;
+                if (match(TK::LPAREN)) {
+                    c.seed = parse_signed_number();
+                    expect(TK::COMMA);
+                    c.increment = parse_signed_number();
+                    expect(TK::RPAREN);
+                }
+            } else if (cur_word("COLLATE") && name_like(peek(1))) {
+                (void)advance();
+                col->type.collate = advance().text;
+                continue;
+            } else {
+                skip_item_unread(owner);  // a column option that is not read
+                return;
+            }
+            col->constraints.push_back(std::move(c));
+        }
+    }
+
+    /// [CONSTRAINT name] PRIMARY KEY (a) | UNIQUE (a) | FOREIGN KEY (a) REFERENCES t (b) | CHECK (expr).
+    /// Returns nullptr and reads nothing when the item is not a constraint.
+    TableConstraint* parse_table_constraint(SQLNode* owner) {
+        (void)owner;
+        const size_t start = this->pos_;
+        std::string_view name;
+        if (cur_word("CONSTRAINT") && name_like(peek(1))) {
+            (void)advance();
+            name = advance().text;
+        }
+        auto* tc = this->template create_node<TableConstraint>();
+        tc->name = name;
+        if (cur_word("PRIMARY") && peek_word(1, "KEY")) {
+            (void)advance();
+            (void)advance();
+            tc->constraint_type = TableConstraint::Type::PRIMARY_KEY;
+            tc->columns = parse_identifier_list();
+        } else if (cur_word("UNIQUE") && peek(1).type == TK::LPAREN) {
+            (void)advance();
+            tc->constraint_type = TableConstraint::Type::UNIQUE;
+            tc->columns = parse_identifier_list();
+        } else if (cur_word("FOREIGN") && peek_word(1, "KEY")) {
+            (void)advance();
+            (void)advance();
+            tc->constraint_type = TableConstraint::Type::FOREIGN_KEY;
+            tc->columns = parse_identifier_list();
+            if (!cur_word("REFERENCES")) error("Expected REFERENCES after FOREIGN KEY");
+            parse_references(tc->ref_table, tc->ref_columns, tc->on_delete_action, tc->on_update_action);
+        } else if (cur_word("CHECK") && peek(1).type == TK::LPAREN) {
+            (void)advance();
+            (void)advance();
+            tc->constraint_type = TableConstraint::Type::CHECK;
+            tc->check_expr = parse_expression();
+            expect(TK::RPAREN);
+        } else {
+            this->pos_ = start;
+            return nullptr;
+        }
+        return tc;
+    }
+
+    [[nodiscard]] bool at_table_constraint() const noexcept {
+        size_t n = 0;
+        if (cur_word("CONSTRAINT")) n = 2;
+        return peek_word(n, "PRIMARY") || peek_word(n, "FOREIGN") ||
+               ((peek_word(n, "UNIQUE") || peek_word(n, "CHECK")) && peek(n + 1).type == TK::LPAREN);
+    }
+
+    /// (key = value, ...) of WITH (...) and OPTIONS (...)
+    void parse_option_params(std::vector<std::pair<std::string_view, SQLNode*>>& params) {
+        expect(TK::LPAREN);
+        if (check(TK::RPAREN)) {
+            (void)advance();
+            return;
+        }
+        do {
+            if (!name_like(current())) error("Expected an option name");
+            const size_t s = this->pos_;
+            (void)advance();
+            while (check(TK::DOT) && name_like(peek(1))) {
+                (void)advance();
+                (void)advance();
+            }
+            std::string_view key = text_between(s, this->pos_);
+            expect(TK::EQ);
+            params.emplace_back(key, parse_expression());
+        } while (match(TK::COMMA));
+        expect(TK::RPAREN);
+    }
+
+    /// An expression in PARTITION BY or CLUSTER BY. DATE(ts) and the like are functions with a type keyword as name.
+    SQLNode* parse_partition_expression() {
+        if (name_like(current()) && peek(1).type == TK::LPAREN && current().type != TK::IDENTIFIER) {
+            const std::string_view name = advance().text;
+            (void)advance();
+            std::vector<SQLNode*> args;
+            if (!check(TK::RPAREN)) {
+                do { args.push_back(parse_expression()); } while (match(TK::COMMA));
+            }
+            expect(TK::RPAREN);
+            return this->template create_node<FunctionCall>(name, args);
+        }
+        return parse_expression();
+    }
+
+    void parse_table_options(CreateTableStmt* stmt) {
+        using K = TableOption::Kind;
+        while (!is_eof() && !check(TK::SEMICOLON)) {
+            (void)match(TK::COMMA);
+            if (is_eof() || check(TK::SEMICOLON)) break;
+            TableOption o;
+            o.kind = K::ENGINE;
+            const size_t start = this->pos_;
+            if (cur_word("DEFAULT") && (peek_word(1, "CHARSET") || peek_word(1, "CHARACTER") || peek_word(1, "COLLATE"))) {
+                (void)advance();
+                o.has_default = true;
+            }
+            if (cur_word("ENGINE")) {
+                (void)advance();
+                o.has_eq = match(TK::EQ);
+                o.value = advance().text;
+            } else if (cur_word("CHARSET") || (cur_word("CHARACTER") && peek_word(1, "SET"))) {
+                o.kind = K::CHARSET;
+                o.character_set_words = cur_word("CHARACTER");
+                (void)advance();
+                if (o.character_set_words) (void)advance();
+                o.has_eq = match(TK::EQ);
+                o.value = advance().text;
+            } else if (cur_word("COLLATE")) {
+                o.kind = K::COLLATE;
+                (void)advance();
+                o.has_eq = match(TK::EQ);
+                o.value = advance().text;
+            } else if (cur_word("COMMENT") && (peek(1).type == TK::STRING || (peek(1).type == TK::EQ && peek(2).type == TK::STRING))) {
+                o.kind = K::COMMENT;
+                (void)advance();
+                o.has_eq = match(TK::EQ);
+                o.expr = parse_primary();
+            } else if (cur_word("AUTO_INCREMENT")) {
+                o.kind = K::AUTO_INCREMENT;
+                (void)advance();
+                o.has_eq = match(TK::EQ);
+                if (!check(TK::NUMBER)) error("Expected a number after AUTO_INCREMENT");
+                o.value = advance().text;
+            } else if (cur_word("ON") && peek_word(1, "COMMIT")) {
+                o.kind = K::ON_COMMIT;
+                (void)advance();
+                (void)advance();
+                if ((cur_word("PRESERVE") || cur_word("DELETE")) && peek_word(1, "ROWS")) {
+                    const size_t s = this->pos_;
+                    (void)advance();
+                    (void)advance();
+                    o.value = text_between(s, this->pos_);
+                } else if (cur_word("DROP")) {
+                    o.value = advance().text;
+                } else {
+                    error("Expected PRESERVE ROWS, DELETE ROWS or DROP after ON COMMIT");
+                }
+            } else if (cur_word("PARTITION") && peek_word(1, "BY")) {
+                o.kind = K::PARTITION_BY;
+                (void)advance();
+                (void)advance();
+                if ((cur_word("RANGE") || cur_word("LIST") || cur_word("HASH")) && peek(1).type == TK::LPAREN) {
+                    o.value = advance().text;
+                    (void)advance();
+                    do { o.exprs.push_back(parse_partition_expression()); } while (match(TK::COMMA));
+                    expect(TK::RPAREN);
+                } else {
+                    do { o.exprs.push_back(parse_partition_expression()); } while (match(TK::COMMA));
+                }
+            } else if (cur_word("CLUSTER") && peek_word(1, "BY")) {
+                o.kind = K::CLUSTER_BY;
+                (void)advance();
+                (void)advance();
+                do { o.exprs.push_back(parse_partition_expression()); } while (match(TK::COMMA));
+            } else if (cur_word("WITH") && peek(1).type == TK::LPAREN) {
+                o.kind = K::WITH_PARAMS;
+                (void)advance();
+                parse_option_params(o.params);
+            } else if (cur_word("OPTIONS") && peek(1).type == TK::LPAREN) {
+                o.kind = K::OPTIONS;
+                (void)advance();
+                parse_option_params(o.params);
+            } else if (cur_word("WITHOUT") && peek_word(1, "ROWID")) {
+                o.kind = K::WITHOUT_ROWID;
+                (void)advance();
+                (void)advance();
+            } else if (cur_word("STRICT")) {
+                o.kind = K::STRICT;
+                (void)advance();
+            } else if (cur_word("DISTSTYLE") && name_like(peek(1))) {
+                o.kind = K::DISTSTYLE;
+                (void)advance();
+                o.value = advance().text;
+            } else if ((cur_word("DISTKEY") || cur_word("SORTKEY")) && peek(1).type == TK::LPAREN) {
+                o.kind = cur_word("DISTKEY") ? K::DISTKEY : K::SORTKEY;
+                (void)advance();
+                o.names = parse_identifier_list();
+            } else {
+                this->pos_ = start;
+                keep_unread(stmt);  // an option that is not read
+                return;
+            }
+            stmt->options.push_back(std::move(o));
+        }
+    }
+
     /// Parse TRUNCATE statement
     TruncateStmt* parse_truncate() {
         auto stmt = this->template create_node<TruncateStmt>();
+        stmt->source = dialect_;
         expect(TK::TRUNCATE);
-        (void)match(TK::TABLE);  // TABLE keyword is optional
+        stmt->has_table_keyword = match(TK::TABLE);
 
         stmt->table = parse_table_ref();
-
+        while (match(TK::COMMA)) stmt->more_tables.push_back(parse_table_ref());
+        if (cur_word("RESTART") && peek_word(1, "IDENTITY")) {
+            (void)advance();
+            (void)advance();
+            stmt->identity = 1;
+        } else if (cur_word("CONTINUE") && peek_word(1, "IDENTITY")) {
+            (void)advance();
+            (void)advance();
+            stmt->identity = 2;
+        }
+        if (cur_word("CASCADE")) {
+            (void)advance();
+            stmt->cascade = true;
+        } else if (cur_word("RESTRICT")) {
+            (void)advance();
+            stmt->restrict_ = true;
+        }
         return stmt;
     }
 
@@ -2739,34 +3431,41 @@ public:
     SQLNode* parse_create_statement() {
         expect(TK::CREATE);
 
-        // OR REPLACE?
+        // OR REPLACE? (SQL Server writes OR ALTER)
         bool or_replace = false;
+        bool or_alter = false;
         if (match(TK::OR)) {
-            // Handle both REPLACE and REPLACE_KW tokens
-            if (!match(TK::REPLACE) && !match(TK::REPLACE_KW)) {
+            if (match(TK::REPLACE) || match(TK::REPLACE_KW)) {
+                or_replace = true;
+            } else if (match(TK::ALTER)) {
+                or_alter = true;
+            } else {
                 error("Expected REPLACE after OR");
             }
-            or_replace = true;
         }
 
-        // TEMPORARY / TEMP / GLOBAL TEMPORARY?
         bool is_temporary = false;
         bool is_global = false;
-        if (check(TK::IDENTIFIER) && (current().text == "GLOBAL" || current().text == "global")) {
-            (void)advance();
-            is_global = true;
-        }
-        if (check(TK::TEMPORARY) || check(TK::TEMP)) {
-            (void)advance();
-            is_temporary = true;
+        bool unlogged = false;
+        bool materialized = false;
+        bool unique = false;
+        while (true) {
+            if (cur_word("GLOBAL")) { (void)advance(); is_global = true; }
+            else if (check(TK::TEMPORARY) || check(TK::TEMP)) { (void)advance(); is_temporary = true; }
+            else if (cur_word("UNLOGGED")) { (void)advance(); unlogged = true; }
+            else if (cur_word("MATERIALIZED")) { (void)advance(); materialized = true; }
+            else if (check(TK::UNIQUE)) { (void)advance(); unique = true; }
+            else break;
         }
 
         if (check(TK::TABLE)) {
-            return parse_create_table(is_temporary, is_global, or_replace);
+            return parse_create_table(is_temporary, is_global, or_replace, unlogged);
         } else if (check(TK::VIEW)) {
-            return parse_create_view(or_replace);
+            return parse_create_view(or_replace, or_alter, is_temporary, materialized);
         } else if (check(TK::INDEX)) {
-            return parse_create_index();
+            return parse_create_index(unique);
+        } else if (cur_word("SEQUENCE")) {
+            return parse_create_sequence(or_replace, is_temporary);
         } else if (check(TK::SCHEMA) || check(TK::DATABASE)) {
             return parse_create_schema();
         } else if (check(TK::PROCEDURE) || check(TK::PROCEDURE_KW) || check(TK::FUNCTION)) {
@@ -2781,26 +3480,24 @@ public:
             return parse_create_reflection();
         }
 
-        error("Expected TABLE, VIEW, INDEX, SCHEMA, PROCEDURE, FUNCTION, TRIGGER, MODEL, PROJECTION, or REFLECTION after CREATE");
+        error("Expected TABLE, VIEW, INDEX, SEQUENCE, SCHEMA, PROCEDURE, FUNCTION, TRIGGER, MODEL, PROJECTION, or REFLECTION after CREATE");
         return nullptr;
     }
 
-    /// Parse CREATE TABLE (simplified for now)
-    CreateTableStmt* parse_create_table(bool is_temporary = false, bool is_global = false, bool or_replace = false) {
+    /// Parse CREATE TABLE
+    CreateTableStmt* parse_create_table(bool is_temporary = false, bool is_global = false, bool or_replace = false,
+                                        bool unlogged = false) {
         auto stmt = this->template create_node<CreateTableStmt>();
         expect(TK::TABLE);
 
-        // Set temporary flag
         stmt->temporary = is_temporary;
         stmt->global_temporary = is_global;
         stmt->or_replace = or_replace;
+        stmt->unlogged = unlogged;
+        stmt->source = dialect_;
 
         // IF NOT EXISTS?
-        if (match(TK::IF)) {
-            expect(TK::NOT);
-            expect(TK::EXISTS);
-            stmt->if_not_exists = true;
-        }
+        stmt->if_not_exists = match_if_not_exists();
 
         // Table name - must be present (including SQL Server #temp syntax)
         // Be permissive for SQL Server temp tables with # or ## prefix
@@ -2816,81 +3513,187 @@ public:
             return stmt;
         }
 
-        // Column definitions: (col1 type, col2 type, ...)
-        expect(TK::LPAREN);
-        // For now, skip parsing column definitions - just consume tokens until )
-        int paren_depth = 1;
-        while (paren_depth > 0 && !is_eof()) {
-            if (check(TK::LPAREN)) paren_depth++;
-            else if (check(TK::RPAREN)) paren_depth--;
+        // CREATE TABLE t LIKE other
+        if (cur_word("LIKE")) {
             (void)advance();
+            stmt->like_table = parse_table_ref();
+            return stmt;
         }
 
+        // Column definitions: (col1 type, col2 type, ...)
+        expect(TK::LPAREN);
+        stmt->has_column_list = true;
+        if (!check(TK::RPAREN)) {
+            do {
+                if (cur_word("LIKE") && name_like(peek(1))) {
+                    (void)advance();
+                    stmt->like_table = parse_table_ref();
+                    stmt->like_paren = true;
+                    while ((cur_word("INCLUDING") || cur_word("EXCLUDING")) && name_like(peek(1))) {
+                        const bool including = cur_word("INCLUDING");
+                        (void)advance();
+                        stmt->like_options.emplace_back(including, advance().text);
+                    }
+                } else if (at_table_constraint()) {
+                    if (auto* tc = parse_table_constraint(stmt)) stmt->constraints.push_back(tc);
+                    skip_item_unread(stmt);  // a constraint option that is not read
+                } else if (at_mysql_index_definition() || cur_word("FULLTEXT") || cur_word("SPATIAL") ||
+                           (cur_word("UNIQUE") && !(peek(1).type == TK::LPAREN))) {
+                    skip_item_unread(stmt);  // MySQL index definitions are not read
+                } else {
+                    stmt->columns.push_back(parse_column_def(stmt));
+                }
+            } while (match(TK::COMMA));
+        }
+        expect(TK::RPAREN);
+
+        // CREATE TABLE t (a, b) AS SELECT ...
+        if (match(TK::AS)) {
+            stmt->as_select = static_cast<SelectStmt*>(parse_select());
+            return stmt;
+        }
+
+        parse_table_options(stmt);
         return stmt;
     }
 
     /// Parse CREATE VIEW
-    CreateViewStmt* parse_create_view(bool or_replace) {
+    CreateViewStmt* parse_create_view(bool or_replace, bool or_alter = false, bool temporary = false,
+                                      bool materialized = false) {
         auto stmt = this->template create_node<CreateViewStmt>();
         stmt->or_replace = or_replace;
+        stmt->or_alter = or_alter;
+        stmt->temporary = temporary;
+        stmt->materialized = materialized;
+        stmt->source = dialect_;
         expect(TK::VIEW);
+
+        stmt->if_not_exists = match_if_not_exists();
 
         // View name
         if (!check(TK::IDENTIFIER)) {
             error("Expected view name");
         }
-        stmt->name = advance().text;
+        stmt->name_ref = parse_table_ref();
+        stmt->name = stmt->name_ref->table;
+        if (check(TK::LPAREN)) stmt->columns = parse_identifier_list();
 
         expect(TK::AS);
         stmt->query = static_cast<SelectStmt*>(parse_select());
+
+        if (check(TK::WITH) && (peek(1).type == TK::CHECK || peek_word(1, "CASCADED") || peek_word(1, "LOCAL"))) {
+            (void)advance();
+            int option = 1;
+            if (cur_word("CASCADED")) { (void)advance(); option = 2; }
+            else if (cur_word("LOCAL")) { (void)advance(); option = 3; }
+            expect(TK::CHECK);
+            if (!cur_word("OPTION")) error("Expected OPTION after CHECK");
+            (void)advance();
+            stmt->check_option = option;
+        }
 
         return stmt;
     }
 
     /// Parse CREATE INDEX
-    CreateIndexStmt* parse_create_index() {
+    CreateIndexStmt* parse_create_index(bool unique = false) {
         auto stmt = this->template create_node<CreateIndexStmt>();
+        stmt->unique = unique;
+        stmt->source = dialect_;
         expect(TK::INDEX);
 
-        // Index name
-        if (check(TK::IDENTIFIER)) {
-            stmt->index_name = advance().text;  // Store string_view directly
+        if (cur_word("CONCURRENTLY")) {
+            (void)advance();
+            stmt->concurrently = true;
+        }
+        stmt->if_not_exists = match_if_not_exists();
+
+        // Index name (optional in PostgreSQL)
+        if (!check(TK::ON)) {
+            stmt->name = parse_table_ref();
+            stmt->index_name = stmt->name->table;
         }
 
         expect(TK::ON);
         stmt->table = parse_table_ref();
 
-        // Column list
+        if (cur_word("USING") && name_like(peek(1))) {
+            (void)advance();
+            stmt->method = advance().text;
+        }
+
+        // Column list: names, expressions, ASC | DESC, NULLS FIRST | LAST
         expect(TK::LPAREN);
         do {
-            if (check(TK::IDENTIFIER)) {
-                stmt->columns.push_back(advance().text);  // Store string_view directly
+            IndexItem item;
+            if (check(TK::LPAREN)) {
+                (void)advance();
+                item.expr = parse_expression();
+                expect(TK::RPAREN);
+                item.parenthesized = true;
+            } else {
+                item.expr = parse_expression();
             }
+            if (match(TK::DESC)) item.order = 2;
+            else if (match(TK::ASC)) item.order = 1;
+            if (match(TK::NULLS)) {
+                if (match(TK::FIRST)) item.nulls = 1;
+                else {
+                    expect(TK::LAST);
+                    item.nulls = 2;
+                }
+            }
+            stmt->items.push_back(item);
         } while (match(TK::COMMA));
         expect(TK::RPAREN);
 
+        if (cur_word("USING") && name_like(peek(1)) && stmt->method.empty()) {
+            (void)advance();
+            stmt->method = advance().text;
+            stmt->method_after_columns = true;
+        }
+        if (cur_word("INCLUDE") && peek(1).type == TK::LPAREN) {
+            (void)advance();
+            stmt->include = parse_identifier_list();
+        }
+        if (match(TK::WHERE)) stmt->where = parse_expression();
+
+        return stmt;
+    }
+
+    /// Parse CREATE SEQUENCE
+    CreateSequenceStmt* parse_create_sequence(bool or_replace, bool temporary) {
+        auto stmt = this->template create_node<CreateSequenceStmt>();
+        stmt->or_replace = or_replace;
+        stmt->temporary = temporary;
+        stmt->source = dialect_;
+        (void)advance();  // SEQUENCE
+        stmt->if_not_exists = match_if_not_exists();
+        stmt->name = parse_table_ref();
+        parse_sequence_options(stmt->options);
         return stmt;
     }
 
     /// Parse CREATE SCHEMA/DATABASE
     CreateSchemaStmt* parse_create_schema() {
         auto stmt = this->template create_node<CreateSchemaStmt>();
+        stmt->source = dialect_;
         if (match(TK::SCHEMA)) {
             // CREATE SCHEMA
         } else if (match(TK::DATABASE)) {
-            // CREATE DATABASE
+            stmt->is_database = true;
         }
 
         // IF NOT EXISTS?
-        if (match(TK::IF)) {
-            expect(TK::NOT);
-            expect(TK::EXISTS);
-            stmt->if_not_exists = true;
-        }
+        stmt->if_not_exists = match_if_not_exists();
 
         // Schema name
-        if (check(TK::IDENTIFIER)) {
+        if (name_like(current()) && !cur_word("AUTHORIZATION")) {
             stmt->name = advance().text;
+        }
+        if (cur_word("AUTHORIZATION") && name_like(peek(1))) {
+            (void)advance();
+            stmt->authorization = advance().text;
         }
 
         return stmt;
@@ -2899,6 +3702,8 @@ public:
     /// Parse CREATE PROJECTION (Vertica)
     CreateViewStmt* parse_create_projection() {
         auto stmt = this->template create_node<CreateViewStmt>();
+        stmt->projection = true;
+        stmt->source = dialect_;
         expect(TK::PROJECTION);
 
         // Projection name
@@ -2918,6 +3723,7 @@ public:
     /// Parse CREATE REFLECTION (Dremio)
     CreateViewStmt* parse_create_reflection() {
         auto stmt = this->template create_node<CreateViewStmt>();
+        stmt->projection = true;
         if (check(TK::IDENTIFIER) && (current().text == "REFLECTION" || current().text == "reflection")) {
             (void)advance();  // consume REFLECTION
         }
@@ -2939,14 +3745,31 @@ public:
     SQLNode* parse_drop_statement() {
         expect(TK::DROP);
 
+        bool temporary = false;
+        if (check(TK::TEMPORARY) || check(TK::TEMP)) {
+            (void)advance();
+            temporary = true;
+        }
+        bool materialized = false;
+        if (cur_word("MATERIALIZED") && peek(1).type == TK::VIEW) {
+            (void)advance();
+            materialized = true;
+        }
+
         if (check(TK::TABLE)) {
-            return parse_drop_table();
+            auto* stmt = parse_drop_table();
+            stmt->temporary = temporary;
+            return stmt;
         } else if (check(TK::VIEW)) {
-            return parse_drop_view();
+            auto* stmt = parse_drop_view();
+            stmt->materialized = materialized;
+            return stmt;
         } else if (check(TK::INDEX)) {
             return parse_drop_index();
         } else if (check(TK::SCHEMA) || check(TK::DATABASE)) {
             return parse_drop_schema();
+        } else if (cur_word("SEQUENCE")) {
+            return parse_drop_sequence();
         } else if (check(TK::PROCEDURE) || check(TK::PROCEDURE_KW) || check(TK::FUNCTION)) {
             return parse_drop_procedure();
         } else if (check(TK::TRIGGER)) {
@@ -2955,26 +3778,45 @@ public:
             return parse_drop_model();
         }
 
-        error("Expected TABLE, VIEW, INDEX, SCHEMA, PROCEDURE, FUNCTION, TRIGGER, or MODEL after DROP");
+        error("Expected TABLE, VIEW, INDEX, SEQUENCE, SCHEMA, PROCEDURE, FUNCTION, TRIGGER, or MODEL after DROP");
         return nullptr;
+    }
+
+    /// IF EXISTS, the names, CASCADE or RESTRICT of a DROP statement
+    void parse_drop_names(DropObjectStmt* stmt) {
+        stmt->source = dialect_;
+        stmt->if_exists = match_if_exists();
+        do {
+            stmt->names.push_back(parse_table_ref());
+        } while (match(TK::COMMA));
+    }
+
+    void parse_drop_behavior(DropObjectStmt* stmt) {
+        if (cur_word("CASCADE")) {
+            (void)advance();
+            stmt->behavior = DropBehavior::CASCADE;
+        } else if (cur_word("RESTRICT")) {
+            (void)advance();
+            stmt->behavior = DropBehavior::RESTRICT;
+        }
     }
 
     /// Parse DROP TABLE
     DropTableStmt* parse_drop_table() {
         auto stmt = this->template create_node<DropTableStmt>();
         expect(TK::TABLE);
-
-        // IF EXISTS?
-        if (match(TK::IF) || match(TK::IF_KW)) {
-            if (match(TK::EXISTS) || match(TK::EXISTS_KW)) {
-                stmt->if_exists = true;
-            } else {
-                error("Expected EXISTS after IF");
-            }
+        parse_drop_names(stmt);
+        stmt->table = stmt->names.front();
+        parse_drop_behavior(stmt);
+        stmt->cascade = stmt->behavior == DropBehavior::CASCADE;
+        if (stmt->cascade && cur_word("CONSTRAINTS")) {
+            (void)advance();
+            stmt->cascade_constraints = true;
         }
-
-        stmt->table = parse_table_ref();
-
+        if (cur_word("PURGE")) {
+            (void)advance();
+            stmt->purge = true;
+        }
         return stmt;
     }
 
@@ -2982,17 +3824,10 @@ public:
     DropViewStmt* parse_drop_view() {
         auto stmt = this->template create_node<DropViewStmt>();
         expect(TK::VIEW);
-
-        // IF EXISTS?
-        if (match(TK::IF)) {
-            expect(TK::EXISTS);
-            stmt->if_exists = true;
-        }
-
-        if (check(TK::IDENTIFIER)) {
-            stmt->name = advance().text;
-        }
-
+        parse_drop_names(stmt);
+        stmt->name = stmt->names.front()->table;
+        parse_drop_behavior(stmt);
+        stmt->cascade = stmt->behavior == DropBehavior::CASCADE;
         return stmt;
     }
 
@@ -3000,17 +3835,14 @@ public:
     DropIndexStmt* parse_drop_index() {
         auto stmt = this->template create_node<DropIndexStmt>();
         expect(TK::INDEX);
-
-        // IF EXISTS?
-        if (match(TK::IF)) {
-            expect(TK::EXISTS);
-            stmt->if_exists = true;
+        if (cur_word("CONCURRENTLY")) {
+            (void)advance();
+            stmt->concurrently = true;
         }
-
-        if (check(TK::IDENTIFIER)) {
-            stmt->index_name = advance().text;  // Store string_view directly
-        }
-
+        parse_drop_names(stmt);
+        stmt->index_name = stmt->names.front()->table;
+        if (match(TK::ON)) stmt->table = parse_table_ref();
+        parse_drop_behavior(stmt);
         return stmt;
     }
 
@@ -3020,131 +3852,267 @@ public:
         if (match(TK::SCHEMA)) {
             // DROP SCHEMA
         } else if (match(TK::DATABASE)) {
-            // DROP DATABASE
+            stmt->is_database = true;
         }
-
-        // IF EXISTS?
-        if (match(TK::IF)) {
-            expect(TK::EXISTS);
-            stmt->if_exists = true;
-        }
-
-        if (check(TK::IDENTIFIER)) {
-            stmt->name = advance().text;
-        }
-
+        parse_drop_names(stmt);
+        stmt->name = stmt->names.front()->table;
+        parse_drop_behavior(stmt);
+        stmt->cascade = stmt->behavior == DropBehavior::CASCADE;
         return stmt;
+    }
+
+    DropSequenceStmt* parse_drop_sequence() {
+        auto stmt = this->template create_node<DropSequenceStmt>();
+        (void)advance();  // SEQUENCE
+        parse_drop_names(stmt);
+        parse_drop_behavior(stmt);
+        return stmt;
+    }
+
+    /// COMMENT ON TABLE t IS 'text'
+    CommentStmt* parse_comment_on() {
+        auto stmt = this->template create_node<CommentStmt>();
+        stmt->source = dialect_;
+        (void)advance();  // COMMENT
+        (void)advance();  // ON
+        if (cur_word("MATERIALIZED") && peek(1).type == TK::VIEW) {
+            (void)advance();
+            (void)advance();
+            stmt->object = "MATERIALIZED VIEW";
+        } else if (check(TK::TABLE)) {
+            (void)advance();
+            stmt->object = "TABLE";
+        } else if (check(TK::VIEW)) {
+            (void)advance();
+            stmt->object = "VIEW";
+        } else if (check(TK::INDEX)) {
+            (void)advance();
+            stmt->object = "INDEX";
+        } else if (check(TK::SCHEMA)) {
+            (void)advance();
+            stmt->object = "SCHEMA";
+        } else if (cur_word("COLUMN")) {
+            (void)advance();
+            stmt->object = "COLUMN";
+        } else if (cur_word("SEQUENCE")) {
+            (void)advance();
+            stmt->object = "SEQUENCE";
+        } else {
+            keep_unread(stmt);  // other objects are not read
+            return stmt;
+        }
+        do {
+            if (!name_like(current())) error("Expected a name in COMMENT ON");
+            stmt->parts.push_back(advance().text);
+        } while (match(TK::DOT));
+        if (!cur_word("IS")) {
+            if (!check(TK::IS)) error("Expected IS in COMMENT ON");
+        }
+        (void)advance();
+        if (cur_word("NULL")) {
+            (void)advance();
+        } else if (check(TK::STRING)) {
+            stmt->text = parse_primary();
+        } else {
+            error("Expected a string or NULL after IS");
+        }
+        return stmt;
+    }
+
+    [[nodiscard]] bool starts_alter_action(const TokenType& t) const noexcept {
+        static constexpr std::string_view words[] = {"ADD", "DROP", "ALTER", "RENAME", "MODIFY", "CHANGE", "SET", "OWNER",
+            "ENABLE", "DISABLE", "VALIDATE", "ATTACH", "DETACH", "CLUSTER", "RESET", "INHERIT", "NO", "FORCE", "REPLICA"};
+        for (auto w : words) if (is_word(t, w)) return true;
+        return false;
     }
 
     /// Parse ALTER TABLE statement
     SQLNode* parse_alter_statement() {
         auto stmt = this->template create_node<AlterTableStmt>();
+        stmt->source = dialect_;
         expect(TK::ALTER);
         expect(TK::TABLE);
+
+        stmt->if_exists = match_if_exists();
 
         // Table name
         stmt->table = parse_table_ref();
 
-        // Determine operation type
-        if (check(TK::ADD)) {
-            (void)advance();
-            stmt->operation = AlterOperation::ADD_COLUMN;
-
-            // COLUMN keyword (optional)
-            if (check(TK::IDENTIFIER) && (current().text == "COLUMN" || current().text == "column")) {
-                (void)advance();
-            }
-
-            // Column definition - simplified: just capture name and type
-            auto col_def = this->template create_node<ColumnDef>();
-            if (check(TK::IDENTIFIER)) {
-                col_def->name = advance().text;
-            }
-            // Type
-            if (check(TK::IDENTIFIER)) {
-                col_def->type = advance().text;
-            }
-            // Constraints and defaults of the column are kept as text that was not understood
-            keep_unread(stmt, true);
-            stmt->column_def = col_def;
-
-        } else if (check(TK::DROP)) {
-            (void)advance();
-            stmt->operation = AlterOperation::DROP_COLUMN;
-
-            // COLUMN keyword (optional)
-            if (check(TK::IDENTIFIER) && (current().text == "COLUMN" || current().text == "column")) {
-                (void)advance();
-            }
-
-            // Column name
-            if (check(TK::IDENTIFIER)) {
-                stmt->old_name = advance().text;
-            }
-
-        } else if (check(TK::IDENTIFIER)) {
-            std::string_view keyword = current().text;
-
-            if (keyword == "MODIFY" || keyword == "modify" || keyword == "ALTER" || keyword == "alter") {
-                (void)advance();
-                stmt->operation = AlterOperation::MODIFY_COLUMN;
-
-                // COLUMN keyword (optional)
-                if (check(TK::IDENTIFIER) && (current().text == "COLUMN" || current().text == "column")) {
-                    (void)advance();
-                }
-
-                // Column definition
-                auto col_def = this->template create_node<ColumnDef>();
-                if (check(TK::IDENTIFIER)) {
-                    col_def->name = advance().text;
-                }
-                // Type
-                if (check(TK::IDENTIFIER)) {
-                    col_def->type = advance().text;
-                }
-                keep_unread(stmt, true);
-                stmt->column_def = col_def;
-
-            } else if (keyword == "RENAME" || keyword == "rename") {
-                (void)advance();
-
-                // COLUMN or TO?
-                if (check(TK::IDENTIFIER)) {
-                    std::string_view next = current().text;
-                    if (next == "COLUMN" || next == "column") {
-                        (void)advance();
-                        stmt->operation = AlterOperation::RENAME_COLUMN;
-
-                        // Old column name
-                        if (check(TK::IDENTIFIER)) {
-                            stmt->old_name = advance().text;
-                        }
-
-                        // TO keyword
-                        if (check(TK::IDENTIFIER) && (current().text == "TO" || current().text == "to")) {
-                            (void)advance();
-                        }
-
-                        // New column name
-                        if (check(TK::IDENTIFIER)) {
-                            stmt->new_name = advance().text;
-                        }
-
-                    } else if (next == "TO" || next == "to") {
-                        (void)advance();
-                        stmt->operation = AlterOperation::RENAME_TABLE;
-
-                        // New table name
-                        if (check(TK::IDENTIFIER)) {
-                            stmt->new_name = advance().text;
-                        }
-                    }
-                }
-            }
-        }
+        do {
+            parse_alter_action(stmt);
+        } while (!is_eof() && !check(TK::SEMICOLON) && match(TK::COMMA));
 
         return stmt;
+    }
+
+    void parse_alter_action(AlterTableStmt* stmt) {
+        using K = AlterAction::Kind;
+        AlterAction a;
+        if (cur_word("ADD")) {
+            (void)advance();
+            const bool constraint = cur_word("CONSTRAINT") || (cur_word("PRIMARY") && peek_word(1, "KEY")) ||
+                                    (cur_word("FOREIGN") && peek_word(1, "KEY")) ||
+                                    ((cur_word("UNIQUE") || cur_word("CHECK")) && peek(1).type == TK::LPAREN);
+            if (constraint) {
+                a.kind = K::ADD_CONSTRAINT;
+                a.constraint = parse_table_constraint(stmt);
+                if (!a.constraint) error("Expected a constraint after ADD");
+                skip_item_unread(stmt);
+                stmt->actions.push_back(std::move(a));
+                return;
+            }
+            if (check(TK::LPAREN) && name_like(peek(1))) {  // Oracle: ADD (a INT, b INT)
+                (void)advance();
+                do {
+                    AlterAction each;
+                    each.kind = K::ADD_COLUMN;
+                    each.column = parse_column_def(stmt);
+                    stmt->actions.push_back(std::move(each));
+                } while (match(TK::COMMA));
+                expect(TK::RPAREN);
+                return;
+            }
+            if (cur_word("COLUMN")) (void)advance();
+            a.if_not_exists = match_if_not_exists();
+            a.kind = K::ADD_COLUMN;
+            a.column = parse_column_def(stmt);
+            stmt->actions.push_back(std::move(a));
+            // SQL Server: ADD a INT, b INT
+            while (check(TK::COMMA) && name_like(peek(1)) && !starts_alter_action(peek(1))) {
+                (void)advance();
+                AlterAction each;
+                each.kind = K::ADD_COLUMN;
+                each.column = parse_column_def(stmt);
+                stmt->actions.push_back(std::move(each));
+            }
+            return;
+        }
+        if (cur_word("DROP")) {
+            (void)advance();
+            const bool constraint = cur_word("CONSTRAINT");
+            if (constraint) {
+                (void)advance();
+                a.kind = K::DROP_CONSTRAINT;
+            } else if (cur_word("COLUMN")) {
+                (void)advance();
+                a.kind = K::DROP_COLUMN;
+            } else if (name_like(current()) && !cur_word("PRIMARY") && !cur_word("FOREIGN") && !cur_word("INDEX") &&
+                       !cur_word("KEY") && !cur_word("CHECK") && !cur_word("PARTITION")) {
+                a.kind = K::DROP_COLUMN;
+            } else {
+                keep_unread(stmt);  // other DROP actions are not read
+                return;
+            }
+            a.if_exists = match_if_exists();
+            if (!name_like(current())) error("Expected a name after DROP");
+            a.name = advance().text;
+            if (cur_word("CASCADE")) { (void)advance(); a.behavior = DropBehavior::CASCADE; }
+            else if (cur_word("RESTRICT")) { (void)advance(); a.behavior = DropBehavior::RESTRICT; }
+            stmt->actions.push_back(std::move(a));
+            return;
+        }
+        if (cur_word("ALTER")) {
+            (void)advance();
+            if (cur_word("COLUMN")) (void)advance();
+            if (!name_like(current())) error("Expected a column name after ALTER COLUMN");
+            const std::string_view column = advance().text;
+            a.name = column;
+            if (cur_word("SET") && peek_word(1, "DEFAULT")) {
+                (void)advance();
+                (void)advance();
+                a.kind = K::SET_DEFAULT;
+                a.expr = parse_expression();
+            } else if (cur_word("DROP") && peek_word(1, "DEFAULT")) {
+                (void)advance();
+                (void)advance();
+                a.kind = K::DROP_DEFAULT;
+            } else if (cur_word("SET") && peek_word(1, "NOT") && peek_word(2, "NULL")) {
+                for (int i = 0; i < 3; ++i) (void)advance();
+                a.kind = K::SET_NOT_NULL;
+            } else if (cur_word("DROP") && peek_word(1, "NOT") && peek_word(2, "NULL")) {
+                for (int i = 0; i < 3; ++i) (void)advance();
+                a.kind = K::DROP_NOT_NULL;
+            } else if ((cur_word("SET") && peek_word(1, "DATA") && peek_word(2, "TYPE")) || cur_word("TYPE")) {
+                if (cur_word("SET")) {
+                    for (int i = 0; i < 3; ++i) (void)advance();
+                    a.set_data_type = true;
+                } else {
+                    (void)advance();
+                }
+                a.kind = K::ALTER_TYPE;
+                a.type = parse_type_spec(stmt);
+                if (a.type.empty()) error("Expected a type");
+                if (check(TK::USING)) {
+                    (void)advance();
+                    a.using_expr = parse_expression();
+                }
+            } else if (cur_word("SET") || cur_word("DROP") || cur_word("ADD") || cur_word("RESET") || cur_word("RESTART")) {
+                keep_unread(stmt);  // other ALTER COLUMN actions are not read
+                return;
+            } else {
+                // SQL Server: ALTER COLUMN c type [NOT NULL]
+                a.kind = K::MODIFY_COLUMN;
+                auto* col = this->template create_node<ColumnDef>();
+                col->name = column;
+                col->type = parse_type_spec(stmt);
+                parse_column_constraints(col, stmt);
+                a.column = col;
+                a.null_after_type = true;
+            }
+            stmt->actions.push_back(std::move(a));
+            return;
+        }
+        if (cur_word("MODIFY")) {
+            (void)advance();
+            if (check(TK::LPAREN)) {  // Oracle: MODIFY (a INT, b INT)
+                (void)advance();
+                do {
+                    AlterAction each;
+                    each.kind = K::MODIFY_COLUMN;
+                    each.column = parse_column_def(stmt);
+                    stmt->actions.push_back(std::move(each));
+                } while (match(TK::COMMA));
+                expect(TK::RPAREN);
+                return;
+            }
+            if (cur_word("COLUMN")) (void)advance();
+            a.kind = K::MODIFY_COLUMN;
+            a.column = parse_column_def(stmt);
+            stmt->actions.push_back(std::move(a));
+            return;
+        }
+        if (cur_word("CHANGE")) {
+            (void)advance();
+            if (cur_word("COLUMN")) (void)advance();
+            if (!name_like(current())) error("Expected a column name after CHANGE");
+            a.kind = K::CHANGE_COLUMN;
+            a.name = advance().text;
+            a.column = parse_column_def(stmt);
+            stmt->actions.push_back(std::move(a));
+            return;
+        }
+        if (cur_word("RENAME")) {
+            (void)advance();
+            if (cur_word("TO")) {
+                (void)advance();
+                a.kind = K::RENAME_TO;
+                a.new_name = advance().text;
+            } else if (cur_word("CONSTRAINT") || cur_word("INDEX") || cur_word("KEY")) {
+                keep_unread(stmt);  // renaming constraints and indexes is not read
+                return;
+            } else {
+                if (cur_word("COLUMN")) (void)advance();
+                if (!name_like(current())) error("Expected a column name after RENAME");
+                a.kind = K::RENAME_COLUMN;
+                a.name = advance().text;
+                if (!cur_word("TO")) error("Expected TO after the column name");
+                (void)advance();
+                a.new_name = advance().text;
+            }
+            stmt->actions.push_back(std::move(a));
+            return;
+        }
+        keep_unread(stmt);  // other ALTER TABLE actions are not read
     }
 
     // ========================================================================
@@ -3241,26 +4209,36 @@ public:
 
     RollbackStmt* parse_rollback() {
         auto stmt = this->template create_node<RollbackStmt>();
+        stmt->source = dialect_;
         expect(TK::ROLLBACK);
-        // Check for TO SAVEPOINT (simplified)
-        if (check(TK::IDENTIFIER)) {
-            std::string_view word = current().text;
-            if (word == "TO" || word == "to") {
-                (void)advance();
-                if (check(TK::IDENTIFIER)) {
-                    stmt->savepoint_name = advance().text;
-                }
-            }
+        if (cur_word("WORK") || cur_word("TRANSACTION") || cur_word("TRAN")) stmt->keyword = advance().text;
+        if (cur_word("TO")) {
+            (void)advance();
+            if (cur_word("SAVEPOINT") && name_like(peek(1))) (void)advance();
+            if (!name_like(current())) error("Expected a savepoint name after TO");
+            stmt->savepoint_name = advance().text;
+        } else if (dialect_ == SQLDialect::SQLServer && name_like(current())) {
+            stmt->savepoint_name = advance().text;  // ROLLBACK TRANSACTION name
         }
         return stmt;
     }
 
+    /// SAVEPOINT name, SAVE TRANSACTION name (SQL Server), RELEASE [SAVEPOINT] name
     SavepointStmt* parse_savepoint() {
         auto stmt = this->template create_node<SavepointStmt>();
-        expect(TK::SAVEPOINT);
-        if (check(TK::IDENTIFIER)) {
-            stmt->name = advance().text;
+        if (cur_word("RELEASE")) {
+            (void)advance();
+            stmt->release = true;
+            if (cur_word("SAVEPOINT") && name_like(peek(1))) (void)advance();
+        } else if (cur_word("SAVE")) {
+            (void)advance();
+            if (!(cur_word("TRANSACTION") || cur_word("TRAN"))) error("Expected TRANSACTION after SAVE");
+            (void)advance();
+        } else {
+            expect(TK::SAVEPOINT);
         }
+        if (!name_like(current())) error("Expected a savepoint name");
+        stmt->name = advance().text;
         return stmt;
     }
 
@@ -4369,8 +5347,8 @@ public:
         stmt->condition = parse_expression();
         expect(TK::THEN);
 
-        // Parse THEN body (simplified - just parse until ELSE/END IF)
-        while (!check(TK::END) && !check(TK::ELSE) && !check(TK::ELSEIF) && !check(TK::ENDIF) && !is_eof()) {
+        // Parse THEN body until ELSIF, ELSEIF, ELSE or END IF
+        while (!check(TK::END) && !check(TK::ELSE) && !check(TK::ELSEIF) && !cur_word("ELSIF") && !check(TK::ENDIF) && !is_eof()) {
             // Skip semicolons
             if (match(TK::SEMICOLON)) {
                 continue;
@@ -4378,14 +5356,14 @@ public:
             stmt->then_stmts.push_back(parse_statement());
         }
 
-        // ELSIF clauses - use elseif_branches field (supports multiple)
-        while (check(TK::ELSEIF)) {
+        // ELSIF and ELSEIF clauses - use elseif_branches field (supports multiple)
+        while (check(TK::ELSEIF) || cur_word("ELSIF")) {
             (void)advance();
             SQLNode* elsif_condition = parse_expression();
             expect(TK::THEN);
 
             std::vector<SQLNode*> elsif_stmts;
-            while (!check(TK::END) && !check(TK::ELSE) && !check(TK::ELSEIF) && !check(TK::ENDIF) && !is_eof()) {
+            while (!check(TK::END) && !check(TK::ELSE) && !check(TK::ELSEIF) && !cur_word("ELSIF") && !check(TK::ENDIF) && !is_eof()) {
                 // Skip semicolons
                 if (match(TK::SEMICOLON)) {
                     continue;
@@ -4810,30 +5788,25 @@ public:
         }
 
         // IF NOT EXISTS?
-        if (match(TK::IF)) {
-            expect(TK::NOT);
-            expect(TK::EXISTS);
-        }
+        stmt->if_not_exists = match_if_not_exists();
 
         // Model name
         if (check(TK::IDENTIFIER)) {
-            stmt->model_name = advance().text;
+            stmt->model_ref = parse_table_ref();
+            stmt->model_name = stmt->model_ref->table;
         }
 
-        // OPTIONS clause (simplified - just skip for now)
-        if (check(TK::IDENTIFIER) && (current().text == "OPTIONS" || current().text == "options")) {
-            const size_t options_start = this->pos_;
+        // OPTIONS (key = value, ...)
+        if (cur_word("OPTIONS") && peek(1).type == TK::LPAREN) {
             (void)advance();
-            if (match(TK::LPAREN)) {
-                int paren_depth = 1;
-                while (paren_depth > 0 && !is_eof()) {
-                    if (check(TK::LPAREN)) paren_depth++;
-                    else if (check(TK::RPAREN)) paren_depth--;
-                    if (paren_depth > 0) (void)advance();
+            parse_option_params(stmt->options);
+            for (const auto& opt : stmt->options) {
+                if (opt.first == "model_type" && opt.second && opt.second->type == SQLNodeKind::LITERAL) {
+                    std::string_view v = static_cast<Literal*>(opt.second)->value;
+                    if (v.size() >= 2 && (v.front() == '\'' || v.front() == '"')) v = v.substr(1, v.size() - 2);
+                    stmt->model_type = v;
                 }
-                expect(TK::RPAREN);
             }
-            mark_statement_unread(stmt, options_start);  // OPTIONS is not read
         }
 
         // AS SELECT ...
@@ -4853,14 +5826,12 @@ public:
         }
 
         // IF EXISTS?
-        if (match(TK::IF)) {
-            expect(TK::EXISTS);
-            stmt->if_exists = true;
-        }
+        stmt->if_exists = match_if_exists();
 
         // Model name
         if (check(TK::IDENTIFIER)) {
-            stmt->model_name = advance().text;
+            stmt->model_ref = parse_table_ref();
+            stmt->model_name = stmt->model_ref->table;
         }
 
         return stmt;

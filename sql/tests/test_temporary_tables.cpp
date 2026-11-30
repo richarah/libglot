@@ -4,9 +4,10 @@
 
 using namespace libglot::sql;
 
-static std::string test_round_trip(const std::string& sql, SQLDialect dialect = SQLDialect::PostgreSQL) {
+static std::string test_round_trip(const std::string& sql, SQLDialect dialect = SQLDialect::PostgreSQL,
+                                   SQLDialect source = SQLDialect::PostgreSQL) {
     libglot::Arena arena;
-    SQLParser parser(arena, sql);
+    SQLParser parser(arena, sql, source);
     auto ast = parser.parse_top_level();
     SQLGenerator gen(dialect);
     return gen.generate(ast);
@@ -15,14 +16,12 @@ static std::string test_round_trip(const std::string& sql, SQLDialect dialect = 
 TEST_CASE("Temporary tables - PostgreSQL", "[temp][postgresql]") {
     SECTION("CREATE TEMP TABLE") {
         std::string sql = "CREATE TEMP TABLE temp_users (id INT, name VARCHAR(100))";
-        // Column definitions are not read yet, so the statement is not written (it used to come out as "(...)")
-        REQUIRE_THROWS_AS(test_round_trip(sql), GenerateError);
+        REQUIRE(test_round_trip(sql) == R"(CREATE TEMPORARY TABLE "temp_users" ("id" INT, "name" VARCHAR(100)))");
     }
 
     SECTION("CREATE TEMPORARY TABLE") {
         std::string sql = "CREATE TEMPORARY TABLE session_data (user_id INT, session_key VARCHAR(255))";
-        // Column definitions are not read yet, so the statement is not written (it used to come out as "(...)")
-        REQUIRE_THROWS_AS(test_round_trip(sql), GenerateError);
+        REQUIRE(test_round_trip(sql) == R"(CREATE TEMPORARY TABLE "session_data" ("user_id" INT, "session_key" VARCHAR(255)))");
     }
 
     SECTION("CREATE TEMP TABLE with SELECT") {
@@ -44,8 +43,7 @@ TEST_CASE("Temporary tables - PostgreSQL", "[temp][postgresql]") {
 TEST_CASE("Temporary tables - MySQL", "[temp][mysql]") {
     SECTION("CREATE TEMPORARY TABLE") {
         std::string sql = "CREATE TEMPORARY TABLE temp_results (id INT, value DECIMAL(10,2))";
-        // Column definitions are not read yet, so the statement is not written (it used to come out as "(...)")
-        REQUIRE_THROWS_AS(test_round_trip(sql, SQLDialect::MySQL), GenerateError);
+        REQUIRE(test_round_trip(sql, SQLDialect::MySQL) == "CREATE TEMPORARY TABLE `temp_results` (`id` INT, `value` DECIMAL(10, 2))");
     }
 
     SECTION("CREATE TEMPORARY TABLE with ENGINE") {
@@ -124,16 +122,16 @@ TEST_CASE("Temporary tables - BigQuery", "[temp][bigquery]") {
 
     SECTION("CREATE TEMPORARY TABLE") {
         std::string sql = "CREATE TEMPORARY TABLE session_data (user_id INT64, timestamp TIMESTAMP)";
-        // Column definitions are not read yet, so the statement is not written (it used to come out as "(...)")
-        REQUIRE_THROWS_AS(test_round_trip(sql, SQLDialect::BigQuery), GenerateError);
+        REQUIRE(test_round_trip(sql, SQLDialect::BigQuery, SQLDialect::BigQuery) ==
+                "CREATE TEMPORARY TABLE `session_data` (`user_id` INT64, `timestamp` TIMESTAMP)");
     }
 }
 
 TEST_CASE("Temporary tables - Snowflake", "[temp][snowflake]") {
     SECTION("CREATE TEMPORARY TABLE") {
         std::string sql = "CREATE TEMPORARY TABLE temp_calculations (id NUMBER, result FLOAT)";
-        // Column definitions are not read yet, so the statement is not written (it used to come out as "(...)")
-        REQUIRE_THROWS_AS(test_round_trip(sql, SQLDialect::Snowflake), GenerateError);
+        REQUIRE(test_round_trip(sql, SQLDialect::Snowflake, SQLDialect::Snowflake) ==
+                R"(CREATE TEMPORARY TABLE "temp_calculations" ("id" NUMBER, "result" FLOAT))");
     }
 
     SECTION("CREATE TEMP TABLE") {
@@ -146,8 +144,8 @@ TEST_CASE("Temporary tables - Snowflake", "[temp][snowflake]") {
 TEST_CASE("Temporary tables - DuckDB", "[temp][duckdb]") {
     SECTION("CREATE TEMP TABLE") {
         std::string sql = "CREATE TEMP TABLE analysis_results (category VARCHAR, count BIGINT)";
-        // Column definitions are not read yet, so the statement is not written (it used to come out as "(...)")
-        REQUIRE_THROWS_AS(test_round_trip(sql, SQLDialect::DuckDB), GenerateError);
+        REQUIRE(test_round_trip(sql, SQLDialect::DuckDB, SQLDialect::DuckDB) ==
+                R"(CREATE TEMPORARY TABLE "analysis_results" ("category" VARCHAR, "count" BIGINT))");
     }
 }
 

@@ -817,6 +817,279 @@ struct PivotSyntax {
 }
 
 // ============================================================================
+/// DDL: CREATE, ALTER and DROP
+///
+/// Facts about what each database can say. Dialects not listed in a function can write the
+/// construct, except where the function says it lists the dialects that can.
+// ============================================================================
+
+/// The family a database belongs to for type names, collations and options that mean the same
+/// inside the family. Generic: no type translation is made, names pass through unchanged.
+enum class TypeGroup : uint8_t { Generic, Postgres, MySQL, SQLServer, Oracle, SQLite, BigQuery };
+
+[[nodiscard]] constexpr TypeGroup type_group(SQLDialect d) noexcept {
+    if (is_postgres_family(d)) return TypeGroup::Postgres;
+    if (is_mysql_family(d)) return TypeGroup::MySQL;
+    switch (d) {
+        case SQLDialect::MariaDB: return TypeGroup::MySQL;
+        case SQLDialect::SQLServer: case SQLDialect::AzureSynapse: return TypeGroup::SQLServer;
+        case SQLDialect::Oracle: return TypeGroup::Oracle;
+        case SQLDialect::SQLite: return TypeGroup::SQLite;
+        case SQLDialect::BigQuery: return TypeGroup::BigQuery;
+        default: return TypeGroup::Generic;
+    }
+}
+
+/// True when the statement read in `source` uses names and options that mean the same in `target`
+[[nodiscard]] constexpr bool same_ddl_family(SQLDialect source, SQLDialect target) noexcept {
+    return source == target || (type_group(source) == type_group(target) && type_group(target) != TypeGroup::Generic);
+}
+
+/// DROP ... IF EXISTS
+[[nodiscard]] constexpr bool supports_drop_if_exists(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::Oracle: case SQLDialect::Teradata: case SQLDialect::DB2: case SQLDialect::Informix:
+        case SQLDialect::Firebird: case SQLDialect::Derby: case SQLDialect::SAPHANA:
+            return false;
+        default:
+            return true;
+    }
+}
+
+/// CREATE TABLE | SCHEMA | SEQUENCE IF NOT EXISTS
+[[nodiscard]] constexpr bool supports_create_if_not_exists(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::Oracle: case SQLDialect::SQLServer: case SQLDialect::AzureSynapse: case SQLDialect::Teradata:
+        case SQLDialect::DB2: case SQLDialect::Informix: case SQLDialect::Firebird: case SQLDialect::Derby:
+        case SQLDialect::SAPHANA:
+            return false;
+        default:
+            return true;
+    }
+}
+
+/// DROP TABLE | VIEW | INDEX | SCHEMA ... CASCADE (and RESTRICT). Schemas can be dropped with CASCADE more widely.
+[[nodiscard]] constexpr bool supports_drop_cascade(SQLDialect d, bool schema) noexcept {
+    if (is_postgres_family(d)) return true;
+    switch (d) {
+        case SQLDialect::Redshift: case SQLDialect::Snowflake: case SQLDialect::DuckDB: case SQLDialect::Vertica:
+            return true;
+        case SQLDialect::BigQuery: case SQLDialect::Trino: case SQLDialect::Presto: case SQLDialect::Athena:
+        case SQLDialect::SparkSQL: case SQLDialect::Databricks: case SQLDialect::Hive: case SQLDialect::Impala:
+        case SQLDialect::H2:
+            return schema;
+        default:
+            return false;
+    }
+}
+
+/// DROP TABLE a, b
+[[nodiscard]] constexpr bool supports_drop_multiple(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::Oracle: case SQLDialect::SQLite: case SQLDialect::BigQuery: case SQLDialect::Snowflake:
+        case SQLDialect::DB2: case SQLDialect::Teradata: case SQLDialect::Trino: case SQLDialect::Presto:
+        case SQLDialect::Athena: case SQLDialect::SparkSQL: case SQLDialect::Databricks: case SQLDialect::Impala:
+            return false;
+        default:
+            return true;
+    }
+}
+
+/// TRUNCATE (SQLite has none)
+[[nodiscard]] constexpr bool supports_truncate(SQLDialect d) noexcept {
+    return d != SQLDialect::SQLite;
+}
+
+/// CREATE INDEX (these databases have no plain indexes)
+[[nodiscard]] constexpr bool supports_create_index(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::BigQuery: case SQLDialect::Snowflake: case SQLDialect::Redshift: case SQLDialect::Trino:
+        case SQLDialect::Presto: case SQLDialect::Athena: case SQLDialect::Hive: case SQLDialect::Impala:
+        case SQLDialect::Drill: case SQLDialect::SparkSQL: case SQLDialect::Databricks: case SQLDialect::ClickHouse:
+        case SQLDialect::Dremio: case SQLDialect::Vertica: case SQLDialect::Exasol:
+            return false;
+        default:
+            return true;
+    }
+}
+
+/// CREATE INDEX IF NOT EXISTS
+[[nodiscard]] constexpr bool supports_index_if_not_exists(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::MySQL: case SQLDialect::TiDB: case SQLDialect::SingleStore: case SQLDialect::Oracle:
+        case SQLDialect::SQLServer: case SQLDialect::AzureSynapse: case SQLDialect::DB2: case SQLDialect::Teradata:
+            return false;
+        default:
+            return true;
+    }
+}
+
+/// CREATE SEQUENCE
+[[nodiscard]] constexpr bool supports_sequence(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::MySQL: case SQLDialect::SingleStore: case SQLDialect::SQLite: case SQLDialect::BigQuery:
+        case SQLDialect::ClickHouse: case SQLDialect::Redshift: case SQLDialect::Trino: case SQLDialect::Presto:
+        case SQLDialect::Athena: case SQLDialect::Hive: case SQLDialect::Impala: case SQLDialect::Drill:
+        case SQLDialect::SparkSQL: case SQLDialect::Databricks: case SQLDialect::Dremio: case SQLDialect::Spanner:
+            return false;
+        default:
+            return true;
+    }
+}
+
+/// COMMENT ON ... IS 'text' (these databases have it)
+[[nodiscard]] constexpr bool supports_comment_on(SQLDialect d) noexcept {
+    if (is_postgres_family(d)) return true;
+    switch (d) {
+        case SQLDialect::Redshift: case SQLDialect::Oracle: case SQLDialect::DB2: case SQLDialect::Snowflake:
+        case SQLDialect::H2: case SQLDialect::Teradata: case SQLDialect::Trino: case SQLDialect::Databricks:
+        case SQLDialect::SparkSQL: case SQLDialect::Vertica: case SQLDialect::SAPHANA: case SQLDialect::Exasol:
+        case SQLDialect::DuckDB: case SQLDialect::HSQLDB: case SQLDialect::Netezza:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// CREATE MATERIALIZED VIEW (these databases have it)
+[[nodiscard]] constexpr bool supports_materialized_view(SQLDialect d) noexcept {
+    if (is_postgres_family(d)) return true;
+    switch (d) {
+        case SQLDialect::Redshift: case SQLDialect::Snowflake: case SQLDialect::BigQuery: case SQLDialect::Oracle:
+        case SQLDialect::Databricks: case SQLDialect::Trino: case SQLDialect::ClickHouse: case SQLDialect::Teradata:
+        case SQLDialect::DB2: case SQLDialect::Vertica:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// CREATE TEMPORARY VIEW (these databases have it)
+[[nodiscard]] constexpr bool supports_temporary_view(SQLDialect d) noexcept {
+    if (is_postgres_family(d)) return true;
+    switch (d) {
+        case SQLDialect::SQLite: case SQLDialect::Snowflake: case SQLDialect::DuckDB: case SQLDialect::Redshift:
+        case SQLDialect::SparkSQL: case SQLDialect::Databricks: case SQLDialect::Hive: case SQLDialect::H2:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// CREATE OR REPLACE VIEW (SQL Server writes CREATE OR ALTER VIEW, handled apart)
+[[nodiscard]] constexpr bool supports_create_or_replace_view(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::SQLite: case SQLDialect::SQLServer: case SQLDialect::AzureSynapse: case SQLDialect::DB2:
+        case SQLDialect::Teradata: case SQLDialect::Informix: case SQLDialect::Firebird: case SQLDialect::Derby:
+            return false;
+        default:
+            return true;
+    }
+}
+
+/// CREATE VIEW IF NOT EXISTS (these databases have it; PostgreSQL only for materialized views)
+[[nodiscard]] constexpr bool supports_view_if_not_exists(SQLDialect d, bool materialized) noexcept {
+    if (is_postgres_family(d)) return materialized;
+    switch (d) {
+        case SQLDialect::SQLite: case SQLDialect::BigQuery: case SQLDialect::Snowflake: case SQLDialect::DuckDB:
+        case SQLDialect::MariaDB: case SQLDialect::ClickHouse: case SQLDialect::Trino: case SQLDialect::SparkSQL:
+        case SQLDialect::Databricks: case SQLDialect::Hive: case SQLDialect::H2:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// SAVEPOINT, ROLLBACK TO and RELEASE
+[[nodiscard]] constexpr bool supports_savepoint(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::BigQuery: case SQLDialect::Snowflake: case SQLDialect::ClickHouse: case SQLDialect::Redshift:
+        case SQLDialect::Athena: case SQLDialect::Presto: case SQLDialect::Trino: case SQLDialect::Hive:
+        case SQLDialect::SparkSQL: case SQLDialect::Databricks: case SQLDialect::Impala: case SQLDialect::Drill:
+            return false;
+        default:
+            return true;
+    }
+}
+
+/// GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY (these databases have it)
+[[nodiscard]] constexpr bool supports_generated_identity(SQLDialect d) noexcept {
+    return is_postgres_family(d) || d == SQLDialect::Oracle || d == SQLDialect::DB2 || d == SQLDialect::Teradata;
+}
+
+/// Generated columns: GENERATED ALWAYS AS (expr) [STORED | VIRTUAL]
+struct GeneratedColumnSyntax {
+    bool supported;
+    bool stored;     ///< STORED can be written
+    bool virtual_;   ///< VIRTUAL can be written
+};
+
+[[nodiscard]] constexpr GeneratedColumnSyntax generated_column_syntax(SQLDialect d) noexcept {
+    switch (type_group(d)) {
+        case TypeGroup::Postgres: case TypeGroup::MySQL: case TypeGroup::SQLite: return {true, true, true};
+        case TypeGroup::Oracle: return {true, false, true};
+        default: break;
+    }
+    if (d == SQLDialect::DuckDB) return {true, false, true};
+    return {false, false, false};
+}
+
+/// COMMENT 'text' on a column in CREATE TABLE (these databases have it)
+[[nodiscard]] constexpr bool supports_column_comment(SQLDialect d) noexcept {
+    switch (d) {
+        case SQLDialect::Snowflake: case SQLDialect::ClickHouse: case SQLDialect::SparkSQL: case SQLDialect::Databricks:
+        case SQLDialect::Hive: case SQLDialect::Impala:
+            return true;
+        default:
+            return type_group(d) == TypeGroup::MySQL;
+    }
+}
+
+/// CREATE DATABASE
+[[nodiscard]] constexpr bool supports_create_database(SQLDialect d) noexcept {
+    return d != SQLDialect::SQLite && d != SQLDialect::BigQuery && d != SQLDialect::Oracle && d != SQLDialect::DuckDB;
+}
+
+/// CREATE SCHEMA
+[[nodiscard]] constexpr bool supports_create_schema(SQLDialect d) noexcept {
+    return d != SQLDialect::SQLite && d != SQLDialect::Oracle && d != SQLDialect::ClickHouse;
+}
+
+/// Several actions in one ALTER TABLE, separated by commas
+[[nodiscard]] constexpr bool supports_alter_multiple(SQLDialect d) noexcept {
+    return type_group(d) == TypeGroup::Postgres || type_group(d) == TypeGroup::MySQL || d == SQLDialect::BigQuery;
+}
+
+/// ALTER TABLE ... ADD COLUMN IF NOT EXISTS (these databases have it)
+[[nodiscard]] constexpr bool supports_add_column_if_not_exists(SQLDialect d) noexcept {
+    return is_postgres_family(d) || d == SQLDialect::BigQuery || d == SQLDialect::Snowflake || d == SQLDialect::DuckDB ||
+           d == SQLDialect::MariaDB || d == SQLDialect::Databricks;
+}
+
+/// ALTER TABLE ... DROP COLUMN | CONSTRAINT IF EXISTS (these databases have it)
+[[nodiscard]] constexpr bool supports_alter_drop_if_exists(SQLDialect d) noexcept {
+    return is_postgres_family(d) || d == SQLDialect::BigQuery || d == SQLDialect::SQLServer || d == SQLDialect::AzureSynapse ||
+           d == SQLDialect::MariaDB || d == SQLDialect::DuckDB || d == SQLDialect::Snowflake || d == SQLDialect::Databricks;
+}
+
+/// ALTER TABLE IF EXISTS
+[[nodiscard]] constexpr bool supports_alter_if_exists(SQLDialect d) noexcept {
+    return is_postgres_family(d) || d == SQLDialect::BigQuery || d == SQLDialect::Snowflake || d == SQLDialect::DuckDB ||
+           d == SQLDialect::Databricks;
+}
+
+/// Arrays written after the type: INT[]
+[[nodiscard]] constexpr bool supports_array_suffix(SQLDialect d) noexcept {
+    return is_postgres_family(d) || d == SQLDialect::DuckDB;
+}
+
+/// Types written with angle brackets: ARRAY<INT64>
+[[nodiscard]] constexpr bool supports_angle_types(SQLDialect d) noexcept {
+    return d == SQLDialect::BigQuery || d == SQLDialect::SparkSQL || d == SQLDialect::Databricks || d == SQLDialect::Hive ||
+           d == SQLDialect::Impala;
+}
+
+// ============================================================================
 /// Verify Concept Satisfaction
 /// ============================================================================
 

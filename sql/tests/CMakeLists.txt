@@ -122,6 +122,8 @@ add_sql_test(test_statement_completeness)         # guard against dropped text, 
 target_compile_definitions(test_statement_completeness PRIVATE STATEMENT_COMPLETENESS_CHECK_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/check_same_rows_dropped.py")
 add_sql_test(test_big_features)                   # CONNECT BY, JSON paths, PIVOT and UNPIVOT, ASOF JOIN in every dialect
 target_compile_definitions(test_big_features PRIVATE BIG_FEATURES_CHECK_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/check_same_rows_dropped.py")
+add_sql_test(test_ddl_completeness)               # CREATE TABLE and its types, ALTER, DROP, TRUNCATE, INDEX, VIEW, SCHEMA, SEQUENCE, COMMENT ON, savepoints
+target_compile_definitions(test_ddl_completeness PRIVATE DDL_CHECK_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/check_ddl_sqlite.py")
 
 # ============================================================================
 # OLAP, hierarchical queries, OUTPUT and JSON paths
@@ -134,5 +136,5 @@ add_sql_test(test_connect_by)                    # 15 TEST_CASEs - Oracle CONNEC
 add_sql_test(test_output_clause)                 # 15 TEST_CASEs - SQL Server OUTPUT
 add_sql_test(test_json_path)                     # 20 TEST_CASEs - JSON path expressions
 
-message(STATUS "libglot-sql: 64 test executables configured")
+message(STATUS "libglot-sql: 65 test executables configured")
 message(STATUS "  Progress: every SQL suite is built; features libglot reads are written back whole or raise a GenerateError")
