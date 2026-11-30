@@ -301,14 +301,20 @@ public:
         // Look for common boundary patterns: --boundary or --=_Part_123
         size_t pos = 0;
         std::unordered_map<std::string, int> boundary_candidates;
+        std::unordered_map<std::string, size_t> first_seen;  // order of first appearance, to break ties
 
         while ((pos = body.find("--", pos)) != std::string_view::npos) {
             size_t end = body.find_first_of("\r\n", pos);
             if (end == std::string_view::npos) end = body.length();
 
             std::string candidate(body.substr(pos + 2, end - pos - 2));
+            // The closing delimiter is the boundary followed by two dashes: count it as the boundary
+            if (candidate.size() > 2 && candidate.compare(candidate.size() - 2, 2, "--") == 0) {
+                candidate.resize(candidate.size() - 2);
+            }
             if (!candidate.empty()) {
                 boundary_candidates[candidate]++;
+                first_seen.emplace(candidate, pos);
             }
 
             pos = end;
@@ -318,7 +324,9 @@ public:
         std::string best_boundary;
         int max_count = 0;
         for (const auto& [boundary, count] : boundary_candidates) {
-            if (count > max_count && count > 1) {  // Must appear at least twice
+            if (count > 1 && (count > max_count ||
+                              (count == max_count && first_seen[boundary] < first_seen[best_boundary]))) {
+                // Must appear at least twice; on a tie the one that appears first (the outer one) wins
                 max_count = count;
                 best_boundary = boundary;
             }
@@ -340,8 +348,12 @@ public:
             size_t next_pos = body.find(delimiter, pos + delimiter.length());
 
             if (next_pos == std::string_view::npos) {
+                // A closing delimiter (--boundary--, also with a missing dash) ends the message:
+                // what follows it is not a part
+                size_t after = pos + delimiter.length();
+                if (body.substr(after).find_first_not_of("-\r\n ") == std::string_view::npos) break;
                 // No final boundary - take rest of body
-                parts.push_back(body.substr(pos + delimiter.length()));
+                parts.push_back(body.substr(after));
                 break;
             }
 
